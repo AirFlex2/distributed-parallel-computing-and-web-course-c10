@@ -1942,34 +1942,62 @@ console.log(JSON.stringify({
         }
     }
 
+    function Get-SimKeyState([string]$simKey) {
+        $effResp = Invoke-RestMethod -Uri "http://127.0.0.1:8090/effects?key=$simKey" -Method Get
+        $entry = $effResp.effects.PSObject.Properties[$simKey].Value
+        if ($null -eq $entry) {
+            return @{ effects = 0; result = ""; reason = "" }
+        }
+        return @{
+            effects = [int]$entry.effects
+            result  = [string]$entry.result
+            reason  = [string]$entry.reason
+        }
+    }
+
     if ($null -ne $w4OpFinal) {
         $enrFinal15 = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$w4EnrId" -Method Get -Headers @{ "Authorization" = "Bearer $w4Tok" }
-        $dbCounts15 = ((& $DockerExe compose exec -e PGPASSWORD=dpc_password -T postgres psql -U dpc_user -d dpc_c10 -t -A -c "SELECT (SELECT COUNT(*) FROM decanate_roster WHERE enrollment_id = '$w4EnrId')::text || '|' || (SELECT COUNT(*) FROM notifications WHERE student_id = '$w4SuccessStudent' AND kind = 'registration.succeeded')::text || '|' || (SELECT COUNT(*) FROM processed_messages)::text;") | Out-String).Trim()
-        $effects15 = Invoke-RestMethod -Uri "http://127.0.0.1:8090/effects?key=$w4OpId" -Method Get
-        $effectCount15 = ($effects15.effects.$w4OpId | Measure-Object).Count
+        $dbCounts15 = ((& $DockerExe compose exec -e PGPASSWORD=dpc_password -T postgres psql -U dpc_user -d dpc_c10 -t -A -c "SELECT (SELECT COUNT(*) FROM decanate_roster WHERE enrollment_id = '$w4EnrId')::text || '|' || (SELECT COUNT(*) FROM notifications WHERE student_id = '$w4SuccessStudent' AND operation_id = '$w4OpId' AND kind = 'registration.succeeded')::text || '|' || (SELECT COUNT(*) FROM processed_messages)::text;") | Out-String).Trim()
+        $sim15 = Get-SimKeyState $w4OpId
 
-        if ($enrFinal15.status -eq "confirmed" -and $dbCounts15 -match '^1\|1\|([1-9]\d*)$' -and $effectCount15 -eq 1) {
-            Write-Pass "Web О4.1–О4.3: Outbox->Kafka->external-sim->confirmed (student=$w4SuccessStudent, op=$w4OpId, Location=/v1/operations/$w4OpId, Retry-After>=1, foreign=404, effects=1, db='$dbCounts15')."
+        if ($enrFinal15.status -eq "confirmed" -and $dbCounts15 -match '^1\|1\|([1-9]\d*)$' -and $sim15.effects -eq 1 -and $sim15.result -eq "accepted") {
+            Write-Pass "Web О4.1–О4.3: Outbox->Kafka->external-sim->confirmed (student=$w4SuccessStudent, op=$w4OpId, Location=/v1/operations/$w4OpId, Retry-After>=1, foreign=404, sim_effects=1, db='$dbCounts15')."
         } else {
-            Write-Fail "Помилка Web О4.3: enrStatus=$($enrFinal15.status), dbCounts='$dbCounts15', effects=$effectCount15"
+            Write-Fail "Помилка Web О4.3: enrStatus=$($enrFinal15.status), dbCounts='$dbCounts15', simEffects=$($sim15.effects), simResult=$($sim15.result)"
         }
     } else {
         Write-Fail "Не вдалося отримати succeeded для Web О4.1–О4.3 після 5 спроб."
     }
 
-    # 15.2 Web О4.4: 503 від external-sim + контрольовані збої publisher_before_send та after_external_before_commit
-    $null = Invoke-RestMethod -Uri "http://127.0.0.1:8090/admin/unavailable?seconds=3" -Method Post
-    $tok503 = Get-WebToken "student-web-o21-485"
-    $enr503 = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $tok503"; "Idempotency-Key" = "lr4-503-e-$([guid]::NewGuid().ToString('N'))" } -Body '{"group_id":"DISC-WEB-01"}'
-    $op503 = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$($enr503.id)/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $tok503"; "Idempotency-Key" = "lr4-503-r-$([guid]::NewGuid().ToString('N'))" }
-    $op503Final = $null
-    for ($w = 0; $w -lt 80; $w++) {
-        Start-Sleep -Milliseconds 300
-        $op503Final = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$($op503.id)" -Method Get -Headers @{ "Authorization" = "Bearer $tok503" }
-        if ($op503Final.status -in @("succeeded", "failed")) { break }
+    # 15.2 Web О4.4: Тимчасова 503, контрольовані збої publisher_before_send (на registration.requested) та after_external_before_commit із суворою перевіркою succeeded, та окрема предметна відмова
+    function Invoke-WaitRegistration15([string]$studentLogin, [string]$groupId = "DISC-WEB-01") {
+        $tok = Get-WebToken $studentLogin
+        $enr = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $tok"; "Idempotency-Key" = "lr4-e-$studentLogin-$([guid]::NewGuid().ToString('N'))" } -Body "{`"group_id`":`"$groupId`"}"
+        $enrId = [string]$enr.id
+        $op = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$enrId/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $tok"; "Idempotency-Key" = "lr4-r-$studentLogin-$([guid]::NewGuid().ToString('N'))" }
+        $opId = [string]$op.id
+        $opFinal = $null
+        for ($w = 0; $w -lt 100; $w++) {
+            Start-Sleep -Milliseconds 300
+            $opFinal = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$opId" -Method Get -Headers @{ "Authorization" = "Bearer $tok" }
+            if ($opFinal.status -in @("succeeded", "failed")) { break }
+        }
+        $simState = Get-SimKeyState $opId
+        $dbRow = ((& $DockerExe compose exec -e PGPASSWORD=dpc_password -T postgres psql -U dpc_user -d dpc_c10 -t -A -c "SELECT (SELECT status FROM enrollment WHERE id = '$enrId') || '|' || (SELECT COUNT(*) FROM decanate_roster WHERE enrollment_id = '$enrId')::text || '|' || (SELECT COUNT(*) FROM notifications WHERE operation_id = '$opId' AND kind = 'registration.succeeded')::text || '|' || (SELECT COUNT(*) FROM notifications WHERE operation_id = '$opId' AND kind = 'registration.failed')::text;") | Out-String).Trim()
+        return [pscustomobject]@{ student = $studentLogin; enrId = $enrId; opId = $opId; status = [string]$opFinal.status; sim = $simState; db = $dbRow }
     }
-    $eff503 = Invoke-RestMethod -Uri "http://127.0.0.1:8090/effects?key=$($op503.id)" -Method Get
-    $eff503Cnt = ($eff503.effects.$($op503.id) | Measure-Object).Count
+
+    # 15.2.a Тимчасова 503 від external-sim -> очікуємо succeeded з 1 ефектом, 1 записом у відомості та 1 сповіщенням
+    $res503 = $null
+    foreach ($st503 in @("student-web-o21-480", "student-web-o21-481", "student-web-o21-482", "student-web-o21-483", "student-web-o21-484", "student-web-o21-485")) {
+        $null = Invoke-RestMethod -Uri "http://127.0.0.1:8090/admin/unavailable?seconds=3" -Method Post
+        $cand503 = Invoke-WaitRegistration15 $st503
+        if ($cand503.status -eq "succeeded") {
+            $res503 = $cand503
+            break
+        }
+    }
+    $ok503 = ($null -ne $res503) -and ($res503.status -eq "succeeded") -and ($res503.sim.effects -eq 1) -and ($res503.db -eq "confirmed|1|1|0")
 
     $env:FAULTS = "on"
     $env:ALLOW_TEST_OVERRIDES = "true"
@@ -1978,39 +2006,68 @@ console.log(JSON.stringify({
     Remove-Item Env:ALLOW_TEST_OVERRIDES -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 3
 
-    # Збій 1: publisher_before_send
+    # 15.2.b Збій publisher_before_send саме при публікації registration.requested
     $pubFlag = Join-Path $RepoRoot "faults/publisher_before_send"
-    Set-Content -Path $pubFlag -Value "1" -Encoding UTF8
-    $pubSinceUtc = (Get-Date).ToUniversalTime().AddSeconds(-2).ToString("yyyy-MM-ddTHH:mm:ssZ")
-    $tokPub = Get-WebToken "student-web-o21-486"
-    $enrPub = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $tokPub"; "Idempotency-Key" = "lr4-pub-e-$([guid]::NewGuid().ToString('N'))" } -Body '{"group_id":"DISC-WEB-01"}'
-    $opPub = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$($enrPub.id)/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $tokPub"; "Idempotency-Key" = "lr4-pub-r-$([guid]::NewGuid().ToString('N'))" }
-    $opPubFinal = $null
-    for ($w = 0; $w -lt 80; $w++) {
-        Start-Sleep -Milliseconds 300
-        $opPubFinal = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$($opPub.id)" -Method Get -Headers @{ "Authorization" = "Bearer $tokPub" }
-        if ($opPubFinal.status -in @("succeeded", "failed")) { break }
-    }
-    $pubLogs = (& $DockerExe compose logs --since $pubSinceUtc publisher 2>&1) -join "`n"
-    $pubFaultOk = ($pubLogs -match 'publisher_before_send') -and (-not (Test-Path $pubFlag))
+    $resPub = $null
+    $pubFaultOnRegReq = $false
+    foreach ($stPub in @("student-web-o21-470", "student-web-o21-471", "student-web-o21-472", "student-web-o21-473", "student-web-o21-474", "student-web-o21-475")) {
+        $tokPub = Get-WebToken $stPub
+        $enrPub = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $tokPub"; "Idempotency-Key" = "lr4-pub-e-$stPub-$([guid]::NewGuid().ToString('N'))" } -Body '{"group_id":"DISC-WEB-01"}'
+        $enrPubId = [string]$enrPub.id
 
-    # Збій 2: after_external_before_commit
-    $extFlag = Join-Path $RepoRoot "faults/after_external_before_commit"
-    Set-Content -Path $extFlag -Value "1" -Encoding UTF8
-    $extSinceUtc = (Get-Date).ToUniversalTime().AddSeconds(-2).ToString("yyyy-MM-ddTHH:mm:ssZ")
-    $tokExt = Get-WebToken "student-web-o21-487"
-    $enrExt = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $tokExt"; "Idempotency-Key" = "lr4-ext-e-$([guid]::NewGuid().ToString('N'))" } -Body '{"group_id":"DISC-WEB-01"}'
-    $opExt = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$($enrExt.id)/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $tokExt"; "Idempotency-Key" = "lr4-ext-r-$([guid]::NewGuid().ToString('N'))" }
-    $opExtFinal = $null
-    for ($w = 0; $w -lt 100; $w++) {
-        Start-Sleep -Milliseconds 300
-        $opExtFinal = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$($opExt.id)" -Method Get -Headers @{ "Authorization" = "Bearer $tokExt" }
-        if ($opExtFinal.status -in @("succeeded", "failed")) { break }
+        # Чекаємо публікації enrollment.created ДО встановлення faults/publisher_before_send,
+        # щоб збій гарантовано перехопив саме подію registration.requested
+        for ($ow = 0; $ow -lt 25; $ow++) {
+            Start-Sleep -Milliseconds 200
+            $ecPub = ((& $DockerExe compose exec -e PGPASSWORD=dpc_password -T postgres psql -U dpc_user -d dpc_c10 -t -A -c "SELECT COUNT(*) FROM outbox_events WHERE event_type = 'enrollment.created' AND entity_id = '$enrPubId' AND published_at IS NOT NULL;") | Out-String).Trim()
+            if ([int]$ecPub -ge 1) { break }
+        }
+
+        Set-Content -Path $pubFlag -Value "1" -Encoding UTF8
+        $pubSinceUtc = (Get-Date).ToUniversalTime().AddSeconds(-1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $opPub = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$enrPubId/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $tokPub"; "Idempotency-Key" = "lr4-pub-r-$stPub-$([guid]::NewGuid().ToString('N'))" }
+        $opPubId = [string]$opPub.id
+        $opPubFinal = $null
+        for ($w = 0; $w -lt 100; $w++) {
+            Start-Sleep -Milliseconds 300
+            $opPubFinal = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$opPubId" -Method Get -Headers @{ "Authorization" = "Bearer $tokPub" }
+            if ($opPubFinal.status -in @("succeeded", "failed")) { break }
+        }
+
+        $regEvtId = ((& $DockerExe compose exec -e PGPASSWORD=dpc_password -T postgres psql -U dpc_user -d dpc_c10 -t -A -c "SELECT event_id::text FROM outbox_events WHERE event_type = 'registration.requested' AND entity_id = '$enrPubId' LIMIT 1;") | Out-String).Trim()
+        $pubLogs = (& $DockerExe compose logs --since $pubSinceUtc publisher 2>&1) -join "`n"
+        $hitThisEvt = ($pubLogs -match 'publisher_before_send') -and ($pubLogs -match [regex]::Escape($regEvtId))
+        $publishedAfterRestart = ($pubLogs -match '"event"\s*:\s*"outbox_event_published"') -and ($pubLogs -match '"event_type"\s*:\s*"registration\.requested"') -and ($pubLogs -match [regex]::Escape($regEvtId))
+        $pubFlagDeleted = -not (Test-Path $pubFlag)
+
+        $simPub = Get-SimKeyState $opPubId
+        $dbPub = ((& $DockerExe compose exec -e PGPASSWORD=dpc_password -T postgres psql -U dpc_user -d dpc_c10 -t -A -c "SELECT (SELECT status FROM enrollment WHERE id = '$enrPubId') || '|' || (SELECT COUNT(*) FROM decanate_roster WHERE enrollment_id = '$enrPubId')::text || '|' || (SELECT COUNT(*) FROM notifications WHERE operation_id = '$opPubId' AND kind = 'registration.succeeded')::text || '|' || (SELECT COUNT(*) FROM notifications WHERE operation_id = '$opPubId' AND kind = 'registration.failed')::text;") | Out-String).Trim()
+
+        if ($opPubFinal.status -eq "succeeded") {
+            $pubFaultOnRegReq = $hitThisEvt -and $publishedAfterRestart -and $pubFlagDeleted
+            $resPub = [pscustomobject]@{ opId = $opPubId; status = [string]$opPubFinal.status; sim = $simPub; db = $dbPub }
+            break
+        }
     }
-    $extLogs = (& $DockerExe compose logs --since $extSinceUtc worker 2>&1) -join "`n"
-    $extFaultOk = ($extLogs -match 'after_external_before_commit') -and (-not (Test-Path $extFlag))
-    $effExt = Invoke-RestMethod -Uri "http://127.0.0.1:8090/effects?key=$($opExt.id)" -Method Get
-    $effExtCnt = ($effExt.effects.$($opExt.id) | Measure-Object).Count
+    $okPub = $pubFaultOnRegReq -and ($null -ne $resPub) -and ($resPub.status -eq "succeeded") -and ($resPub.sim.effects -eq 1) -and ($resPub.db -eq "confirmed|1|1|0")
+
+    # 15.2.c Збій after_external_before_commit -> очікуємо succeeded з 1 ефектом, 1 записом у відомості та 1 сповіщенням
+    $extFlag = Join-Path $RepoRoot "faults/after_external_before_commit"
+    $resExt = $null
+    $extFaultOk = $false
+    foreach ($stExt in @("student-web-o21-460", "student-web-o21-461", "student-web-o21-462", "student-web-o21-463", "student-web-o21-464", "student-web-o21-465")) {
+        Set-Content -Path $extFlag -Value "1" -Encoding UTF8
+        $extSinceUtc = (Get-Date).ToUniversalTime().AddSeconds(-1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $candExt = Invoke-WaitRegistration15 $stExt
+        $extLogs = (& $DockerExe compose logs --since $extSinceUtc worker 2>&1) -join "`n"
+        $hitExt = ($extLogs -match 'after_external_before_commit') -and ($extLogs -match [regex]::Escape($candExt.opId)) -and (-not (Test-Path $extFlag))
+        if ($candExt.status -eq "succeeded") {
+            $extFaultOk = $hitExt
+            $resExt = $candExt
+            break
+        }
+    }
+    $okExt = $extFaultOk -and ($null -ne $resExt) -and ($resExt.status -eq "succeeded") -and ($resExt.sim.effects -eq 1) -and ($resExt.db -eq "confirmed|1|1|0")
 
     # Відновлюємо FAULTS=off на publisher і worker
     $env:FAULTS = "off"
@@ -2020,12 +2077,41 @@ console.log(JSON.stringify({
     Remove-Item Env:ALLOW_TEST_OVERRIDES -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 2
 
-    if ($null -ne $op503Final -and $op503Final.status -in @("succeeded", "failed") -and $eff503Cnt -le 1 -and
-        $pubFaultOk -and $null -ne $opPubFinal -and $opPubFinal.status -in @("succeeded", "failed") -and
-        $extFaultOk -and $null -ne $opExtFinal -and $opExtFinal.status -in @("succeeded", "failed") -and $effExtCnt -le 1) {
-        Write-Pass "Web О4.4: Тимчасова 503 ($($op503Final.status), effects=$eff503Cnt), збій publisher_before_send ($($opPubFinal.status)) та збій after_external_before_commit ($($opExtFinal.status), effects=$effExtCnt) відновлені без дублювання."
+    # 15.2.d Окрема перевірка предметної відмови (rejected -> failed, sim.effects=0, roster=0, notif.failed=1, enrollment=held)
+    $rejSample = $null
+    foreach ($batchStart in @(410, 422, 434)) {
+        $batchCandidates = @()
+        for ($idx = $batchStart; $idx -lt ($batchStart + 12); $idx++) {
+            $stName = "student-web-o21-$idx"
+            $tokR = Get-WebToken $stName
+            $enrR = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $tokR"; "Idempotency-Key" = "lr4-rej-e-$idx-$([guid]::NewGuid().ToString('N'))" } -Body '{"group_id":"DISC-WEB-01"}'
+            $opR = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$($enrR.id)/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $tokR"; "Idempotency-Key" = "lr4-rej-r-$idx-$([guid]::NewGuid().ToString('N'))" }
+            $batchCandidates += [pscustomobject]@{ student = $stName; tok = $tokR; enrId = [string]$enrR.id; opId = [string]$opR.id }
+        }
+        for ($rw = 0; $rw -lt 80; $rw++) {
+            Start-Sleep -Milliseconds 300
+            $allDone = $true
+            foreach ($bc in $batchCandidates) {
+                $stObj = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$($bc.opId)" -Method Get -Headers @{ "Authorization" = "Bearer $($bc.tok)" }
+                if ($stObj.status -notin @("succeeded", "failed")) {
+                    $allDone = $false
+                } elseif ($stObj.status -eq "failed" -and $null -eq $rejSample) {
+                    $rejSim = Get-SimKeyState $bc.opId
+                    $rejDb = ((& $DockerExe compose exec -e PGPASSWORD=dpc_password -T postgres psql -U dpc_user -d dpc_c10 -t -A -c "SELECT (SELECT status FROM enrollment WHERE id = '$($bc.enrId)') || '|' || (SELECT COUNT(*) FROM decanate_roster WHERE enrollment_id = '$($bc.enrId)')::text || '|' || (SELECT COUNT(*) FROM notifications WHERE operation_id = '$($bc.opId)' AND kind = 'registration.succeeded')::text || '|' || (SELECT COUNT(*) FROM notifications WHERE operation_id = '$($bc.opId)' AND kind = 'registration.failed')::text;") | Out-String).Trim()
+                    $rejSample = [pscustomobject]@{ opId = $bc.opId; status = [string]$stObj.status; sim = $rejSim; db = $rejDb }
+                }
+            }
+            if ($null -ne $rejSample -and $allDone) { break }
+            if ($allDone) { break }
+        }
+        if ($null -ne $rejSample) { break }
+    }
+    $okRej = ($null -ne $rejSample) -and ($rejSample.status -eq "failed") -and ($rejSample.sim.effects -eq 0) -and ($rejSample.sim.result -eq "rejected") -and ($rejSample.db -eq "held|0|0|1")
+
+    if ($ok503 -and $okPub -and $okExt -and $okRej) {
+        Write-Pass "Web О4.4: 503 (succeeded, effects=1, db=$($res503.db)), збій publisher_before_send на registration.requested (succeeded, effects=1, db=$($resPub.db)), збій after_external_before_commit (succeeded, effects=1, db=$($resExt.db)) і предметна відмова (failed, effects=0, db=$($rejSample.db)) підтверджені."
     } else {
-        Write-Fail "Помилка Web О4.4: 503=$($op503Final.status)/eff=$eff503Cnt, pub=$pubFaultOk/$($opPubFinal.status), ext=$extFaultOk/$($opExtFinal.status)/eff=$effExtCnt"
+        Write-Fail "Помилка Web О4.4: ok503=$ok503 ($($res503.status)/eff=$($res503.sim.effects)/db=$($res503.db)), okPub=$okPub (regReq=$pubFaultOnRegReq/$($resPub.status)/eff=$($resPub.sim.effects)/db=$($resPub.db)), okExt=$okExt ($($resExt.status)/eff=$($resExt.sim.effects)/db=$($resExt.db)), okRej=$okRej ($($rejSample.status)/eff=$($rejSample.sim.effects)/res=$($rejSample.sim.result)/db=$($rejSample.db))"
     }
 
     # 15.3 Web О4.5: Автоматизований запуск runWebLab4Scenario() у JS + перевірка CORS
@@ -2196,26 +2282,32 @@ console.log(JSON.stringify({
         }
     }
 
-    # 16.3 РПО О4.5: Відмовостійкість Spark під навантаженням (зупинка spark-worker-1 і відновлення результату)
+    # 16.3 РПО О4.5: Відмовостійкість Spark під навантаженням (зупинка spark-worker-1 під час активної стадії і підтвердження ExecutorLostFailure)
     $refMain16 = Invoke-RestMethod -Uri "$dpcBaseUrl/v1/reports/main/reference?dataset=main" -Method Get -Headers $Headers
     $o45Trig = Invoke-RestMethod -Uri "$dpcBaseUrl/v1/reports/main/refresh" -Method Post -Headers $Headers -ContentType "application/json" -Body '{"dataset":"main","mode":"baseline","partitions":16,"salt_buckets":8}'
     $o45ConcurrentRes = Invoke-WebRequest -Uri "$dpcBaseUrl/v1/reports/main/refresh" -Method Post -Headers $Headers -ContentType "application/json" -Body '{"dataset":"main","mode":"baseline","partitions":16,"salt_buckets":8}' -SkipHttpErrorCheck
     $o45Killed = $false
-    for ($kw = 0; $kw -lt 30; $kw++) {
-        Start-Sleep -Milliseconds 500
+    $killedAppId = $null
+    for ($kw = 0; $kw -lt 60; $kw++) {
+        Start-Sleep -Milliseconds 250
         try {
             $mJson = Invoke-RestMethod -Uri "http://127.0.0.1:8280/json/" -Method Get -TimeoutSec 2
             if ($mJson.activeapps.Count -gt 0 -and [int]$mJson.aliveworkers -ge 2) {
-                & $DockerExe compose kill spark-worker-1 | Out-Null
-                $o45Killed = $true
-                break
+                $appIdCandidate = [string]$mJson.activeapps[0].id
+                try {
+                    $stagesJson = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/v1/applications/$appIdCandidate/stages" -Method Get -TimeoutSec 2
+                    $activeStage = $stagesJson | Where-Object { $_.status -eq "ACTIVE" -or [int]$_.numActiveTasks -gt 0 } | Select-Object -First 1
+                    if ($null -ne $activeStage) {
+                        & $DockerExe compose kill spark-worker-1 | Out-Null
+                        $o45Killed = $true
+                        $killedAppId = $appIdCandidate
+                        break
+                    }
+                } catch {}
             }
         } catch {}
     }
-    if (-not $o45Killed) {
-        & $DockerExe compose kill spark-worker-1 | Out-Null
-        $o45Killed = $true
-    }
+
     $o45Report = $null
     for ($rw = 0; $rw -lt 160; $rw++) {
         Start-Sleep -Milliseconds 500
@@ -2232,16 +2324,23 @@ console.log(JSON.stringify({
             if ($workersAliveAfter -ge 2) { break }
         } catch {}
     }
+
+    $executorLostRecorded = $false
+    if (-not [string]::IsNullOrWhiteSpace($killedAppId)) {
+        $evCheck = ((& $DockerExe compose exec -T spark-runner python -c "import glob; files = glob.glob('/data/spark-events/$killedAppId*'); print(any('ExecutorLostFailure' in open(f, errors='ignore').read() for f in files))") | Out-String).Trim()
+        $executorLostRecorded = ($evCheck -eq "True")
+    }
+
     $diffsMain16 = if ($null -ne $o45Report -and $o45Report.job.state -eq "done") { Compare-SparkRowsWithReference $o45Report.rows $refMain16.rows } else { 9999 }
-    if ([int]$o45ConcurrentRes.StatusCode -eq 409 -and $o45Killed -and $o45Report.job.state -eq "done" -and $diffsMain16 -eq 0 -and $workersAliveAfter -ge 2) {
-        Write-Pass "РПО О4.5: Паралельний refresh повернув 409, примусова зупинка spark-worker-1 під час задачі ($($o45Trig.run_id)) перерахувалась уцелілим воркером (state=done, diffs=$diffsMain16, workersAlive=$workersAliveAfter)."
+    if ([int]$o45ConcurrentRes.StatusCode -eq 409 -and $o45Killed -and $executorLostRecorded -and $o45Report.job.state -eq "done" -and $diffsMain16 -eq 0 -and $workersAliveAfter -ge 2) {
+        Write-Pass "РПО О4.5: Паралельний refresh повернув 409, зупинка spark-worker-1 під час активної стадії ($killedAppId) зафіксувала ExecutorLostFailure, уцілілий воркер завершив розрахунок ($($o45Trig.run_id), state=done, diffs=$diffsMain16, workersAlive=$workersAliveAfter)."
     } else {
-        Write-Fail "Помилка РПО О4.5: concurrent409=$([int]$o45ConcurrentRes.StatusCode), killed=$o45Killed, state=$($o45Report.job.state), diffs=$diffsMain16, workersAlive=$workersAliveAfter"
+        Write-Fail "Помилка РПО О4.5: concurrent409=$([int]$o45ConcurrentRes.StatusCode), killed=$o45Killed, appId=$killedAppId, executorLostRecorded=$executorLostRecorded, state=$($o45Report.job.state), diffs=$diffsMain16, workersAlive=$workersAliveAfter"
     }
 
 } finally {
     Stop-SpawnedClientServer
-    Remove-Item (Join-Path $RepoRoot "faults/*") -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $RepoRoot "faults/*") -Exclude ".gitkeep" -Force -ErrorAction SilentlyContinue
     $env:FAULTS = "off"
     try { & $DockerExe compose up -d publisher worker spark-worker-1 | Out-Null } catch {}
     Write-Info "Повернення середовища у штатно-захищений режим ALLOW_TEST_OVERRIDES=false..."

@@ -560,4 +560,274 @@ public sealed class WebLab4AsyncOutboxTests : IClassFixture<WebApplicationFactor
             await TestEnvironment.CleanupTestDataAsync(studOrdinary, grp2, disc);
         }
     }
+
+    [SkippableFact]
+    public async Task Web_O4_Confirm_BlockedWith409_WhenActiveOperationExists_EvenIfExpired()
+    {
+        Skip.If(!await TestEnvironment.IsDatabaseAvailableAsync(), "PostgreSQL is not accessible.");
+
+        string stud = $"student-e2e-o4cf-{Guid.NewGuid():N}"[..28];
+        string grp = $"GRP-E2E-O4CF-{Guid.NewGuid():N}"[..24];
+        string disc = $"DISC-E2E-O4CF-{Guid.NewGuid():N}"[..24];
+
+        try
+        {
+            await EnsureTestStudentAndGroupAsync(stud, grp, disc, seats: 5, available: 5);
+
+            using var client = _baseFactory.CreateClient();
+            await LoginAsync(client, stud);
+
+            using var rEnr = new HttpRequestMessage(HttpMethod.Post, "/v1/enrollments");
+            rEnr.Headers.Add("Idempotency-Key", $"ik-cf-{Guid.NewGuid():N}");
+            rEnr.Content = new StringContent(JsonSerializer.Serialize(new { group_id = grp }), Encoding.UTF8, "application/json");
+            using var respEnr = await client.SendAsync(rEnr);
+            Assert.Equal(HttpStatusCode.Created, respEnr.StatusCode);
+            string enrId = JsonDocument.Parse(await respEnr.Content.ReadAsStringAsync()).RootElement.GetProperty("id").GetString()!;
+
+            using var rOp = new HttpRequestMessage(HttpMethod.Post, $"/v1/enrollments/{enrId}/registrations");
+            rOp.Headers.Add("Idempotency-Key", $"ik-cf-op-{Guid.NewGuid():N}");
+            Assert.Equal(HttpStatusCode.Accepted, (await client.SendAsync(rOp)).StatusCode);
+
+            // Прострочуємо held у минуле під час активної операції (pending)
+            await using (var conn = await TestEnvironment.OpenConnectionAsync())
+            await using (var expCmd = new NpgsqlCommand(
+                "UPDATE enrollment SET created_at = NOW() - INTERVAL '2 hours', expires_at = NOW() - INTERVAL '1 hour' WHERE id = @id;", conn))
+            {
+                expCmd.Parameters.AddWithValue("id", Guid.Parse(enrId));
+                await expCmd.ExecuteNonQueryAsync();
+            }
+
+            using var confirmResp = await client.PostAsync($"/v1/enrollments/{enrId}/confirm", null);
+            Assert.Equal(HttpStatusCode.Conflict, confirmResp.StatusCode);
+            Assert.Equal("registration_in_progress",
+                JsonDocument.Parse(await confirmResp.Content.ReadAsStringAsync()).RootElement.GetProperty("error_code").GetString());
+
+            // Стан held і зайняте місце (available = 4) не повинні змінитися
+            using var getEnr = JsonDocument.Parse(await client.GetStringAsync($"/v1/enrollments/{enrId}"));
+            Assert.Equal("held", getEnr.RootElement.GetProperty("status").GetString());
+
+            await using (var connChk = await TestEnvironment.OpenConnectionAsync())
+            await using (var cmdAvail = new NpgsqlCommand("SELECT available FROM discipline_group WHERE id = @grp;", connChk))
+            {
+                cmdAvail.Parameters.AddWithValue("grp", grp);
+                Assert.Equal(4, (int)(await cmdAvail.ExecuteScalarAsync())!);
+            }
+        }
+        finally
+        {
+            await TestEnvironment.CleanupTestDataAsync(stud, grp, disc);
+        }
+    }
+
+    [SkippableFact]
+    public async Task Web_O4_ConcurrentRayAndKafkaRegistration_BlockedMutually()
+    {
+        Skip.If(!await TestEnvironment.IsDatabaseAvailableAsync(), "PostgreSQL is not accessible.");
+
+        string studA = $"student-e2e-rk1-{Guid.NewGuid():N}"[..28];
+        string studB = $"student-e2e-rk2-{Guid.NewGuid():N}"[..28];
+        string grp = $"GRP-E2E-RK-{Guid.NewGuid():N}"[..24];
+        string disc = $"DISC-E2E-RK-{Guid.NewGuid():N}"[..24];
+
+        try
+        {
+            await EnsureTestStudentAndGroupAsync(studA, grp, disc, seats: 5, available: 5);
+            await EnsureTestStudentAndGroupAsync(studB, grp, disc, seats: 5, available: 5);
+
+            using var clientA = _baseFactory.CreateClient();
+            using var clientB = _baseFactory.CreateClient();
+            await LoginAsync(clientA, studA);
+            await LoginAsync(clientB, studB);
+
+            // Напрямок 1: активна операція Kafka блокує прямий POST /v1/enrollment-requests з тим самим enrollment_id
+            using var rEnrA = new HttpRequestMessage(HttpMethod.Post, "/v1/enrollments");
+            rEnrA.Headers.Add("Idempotency-Key", $"ik-rk-a-{Guid.NewGuid():N}");
+            rEnrA.Content = new StringContent(JsonSerializer.Serialize(new { group_id = grp }), Encoding.UTF8, "application/json");
+            using var respEnrA = await clientA.SendAsync(rEnrA);
+            Assert.Equal(HttpStatusCode.Created, respEnrA.StatusCode);
+            string enrIdA = JsonDocument.Parse(await respEnrA.Content.ReadAsStringAsync()).RootElement.GetProperty("id").GetString()!;
+
+            using var rOpA = new HttpRequestMessage(HttpMethod.Post, $"/v1/enrollments/{enrIdA}/registrations");
+            rOpA.Headers.Add("Idempotency-Key", $"ik-rk-op-{Guid.NewGuid():N}");
+            Assert.Equal(HttpStatusCode.Accepted, (await clientA.SendAsync(rOpA)).StatusCode);
+
+            using var dpcReqA = new HttpRequestMessage(HttpMethod.Post, "/v1/enrollment-requests");
+            dpcReqA.Headers.Authorization = new AuthenticationHeaderValue("Bearer", TestEnvironment.ApiAuthToken);
+            dpcReqA.Content = new StringContent(
+                JsonSerializer.Serialize(new { student_id = studA, group_id = grp, enrollment_id = enrIdA }),
+                Encoding.UTF8,
+                "application/json");
+            using var dpcRespA = await clientA.SendAsync(dpcReqA);
+            Assert.Equal(HttpStatusCode.Conflict, dpcRespA.StatusCode);
+            Assert.Equal("registration_in_progress",
+                JsonDocument.Parse(await dpcRespA.Content.ReadAsStringAsync()).RootElement.GetProperty("error_code").GetString());
+
+            // Напрямок 2: активна заявка dpc_queue (queued/processing) блокує запуск нової операції Kafka
+            using var rEnrB = new HttpRequestMessage(HttpMethod.Post, "/v1/enrollments");
+            rEnrB.Headers.Add("Idempotency-Key", $"ik-rk-b-{Guid.NewGuid():N}");
+            rEnrB.Content = new StringContent(JsonSerializer.Serialize(new { group_id = grp }), Encoding.UTF8, "application/json");
+            using var respEnrB = await clientB.SendAsync(rEnrB);
+            Assert.Equal(HttpStatusCode.Created, respEnrB.StatusCode);
+            string enrIdB = JsonDocument.Parse(await respEnrB.Content.ReadAsStringAsync()).RootElement.GetProperty("id").GetString()!;
+
+            await using (var conn = await TestEnvironment.OpenConnectionAsync())
+            await using (var insCmd = new NpgsqlCommand(@"
+                INSERT INTO enrollment_requests (id, student_id, group_id, status, created_at, enrollment_id, requested_enrollment_id, execution_channel)
+                VALUES (@rid, @stud, @grp, 'processing', NOW(), @eid, @eid, 'dpc_queue');", conn))
+            {
+                insCmd.Parameters.AddWithValue("rid", Guid.NewGuid());
+                insCmd.Parameters.AddWithValue("stud", studB);
+                insCmd.Parameters.AddWithValue("grp", grp);
+                insCmd.Parameters.AddWithValue("eid", Guid.Parse(enrIdB));
+                await insCmd.ExecuteNonQueryAsync();
+            }
+
+            using var rOpB = new HttpRequestMessage(HttpMethod.Post, $"/v1/enrollments/{enrIdB}/registrations");
+            rOpB.Headers.Add("Idempotency-Key", $"ik-rk-opb-{Guid.NewGuid():N}");
+            using var respOpB = await clientB.SendAsync(rOpB);
+            Assert.Equal(HttpStatusCode.Conflict, respOpB.StatusCode);
+            Assert.Equal("active_registration_in_progress",
+                JsonDocument.Parse(await respOpB.Content.ReadAsStringAsync()).RootElement.GetProperty("error_code").GetString());
+        }
+        finally
+        {
+            await TestEnvironment.CleanupTestDataAsync(studA, grp, disc);
+            await TestEnvironment.CleanupTestDataAsync(studB, grp, disc);
+        }
+    }
+
+    [SkippableFact]
+    public async Task Web_O4_WorkerRosterConflictAndExpiredRejection_SafeSavepointAndAccurateResult()
+    {
+        bool ready = await TestEnvironment.IsDatabaseAvailableAsync();
+        if (ready)
+        {
+            try
+            {
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+                using var resp = await http.GetAsync("http://localhost:8090/health");
+                ready = resp.IsSuccessStatusCode;
+            }
+            catch
+            {
+                ready = false;
+            }
+        }
+        Skip.If(!ready, "PostgreSQL or external-sim (:8090) is not accessible.");
+
+        string studDupEnr = $"student-e2e-sp1-{Guid.NewGuid():N}"[..28];
+        string studDupDisc = $"student-e2e-sp2-{Guid.NewGuid():N}"[..28];
+        string studExpRej = $"student-e2e-sp3-{Guid.NewGuid():N}"[..28];
+        string grp1 = $"GRP-E2E-SP1-{Guid.NewGuid():N}"[..24];
+        string grp2 = $"GRP-E2E-SP2-{Guid.NewGuid():N}"[..24];
+        string disc = $"DISC-E2E-SP-{Guid.NewGuid():N}"[..24];
+
+        try
+        {
+            await EnsureTestStudentAndGroupAsync(studDupEnr, grp1, disc, seats: 5, available: 5);
+            await EnsureTestStudentAndGroupAsync(studDupDisc, grp1, disc, seats: 5, available: 5);
+            await EnsureTestStudentAndGroupAsync(studExpRej, grp1, disc, seats: 5, available: 5);
+
+            await using (var conn = await TestEnvironment.OpenConnectionAsync())
+            await using (var cmdGrp2 = new NpgsqlCommand(@"
+                INSERT INTO discipline_group (id, discipline_id, group_code, seats, available, opens_at, closes_at, university_tz, closed, dpc_sandbox_enabled)
+                VALUES (@grp2, @discId, 'GC-' || @grp2, 5, 5, NOW() - INTERVAL '1 day', NOW() + INTERVAL '1 day', 'Europe/Kyiv', FALSE, TRUE)
+                ON CONFLICT (id) DO UPDATE SET seats = 5, available = 5, closed = FALSE;", conn))
+            {
+                cmdGrp2.Parameters.AddWithValue("grp2", grp2);
+                cmdGrp2.Parameters.AddWithValue("discId", disc);
+                await cmdGrp2.ExecuteNonQueryAsync();
+            }
+
+            using var cDupEnr = _baseFactory.CreateClient();
+            using var cDupDisc = _baseFactory.CreateClient();
+            using var cExpRej = _baseFactory.CreateClient();
+            await LoginAsync(cDupEnr, studDupEnr);
+            await LoginAsync(cDupDisc, studDupDisc);
+            await LoginAsync(cExpRej, studExpRej);
+
+            Guid opDupEnr = FindDeterministicOpId(id => SimDraw(id, 1) >= 0.16);
+            Guid opDupDisc = FindDeterministicOpId(id => SimDraw(id, 1) >= 0.16);
+            Guid opExpRej = FindDeterministicOpId(id => { double d = SimDraw(id, 1); return d >= 0.06 && d < 0.14; });
+
+            async Task<(Guid EnrId, string Payload)> CreateRegistrationAsync(HttpClient c, string groupId, Guid forcedOpId)
+            {
+                using var rEnr = new HttpRequestMessage(HttpMethod.Post, "/v1/enrollments");
+                rEnr.Headers.Add("Idempotency-Key", $"ik-sp-e-{forcedOpId:N}");
+                rEnr.Content = new StringContent(JsonSerializer.Serialize(new { group_id = groupId }), Encoding.UTF8, "application/json");
+                using var respEnr = await c.SendAsync(rEnr);
+                Assert.Equal(HttpStatusCode.Created, respEnr.StatusCode);
+                Guid enrId = Guid.Parse(JsonDocument.Parse(await respEnr.Content.ReadAsStringAsync()).RootElement.GetProperty("id").GetString()!);
+
+                using var rOp = new HttpRequestMessage(HttpMethod.Post, $"/v1/enrollments/{enrId:D}/registrations");
+                rOp.Headers.Add("Idempotency-Key", $"ik-sp-op-{forcedOpId:N}");
+                rOp.Headers.Add("X-Test-Operation-Id", forcedOpId.ToString("D"));
+                Assert.Equal(HttpStatusCode.Accepted, (await c.SendAsync(rOp)).StatusCode);
+
+                await using var conn = await TestEnvironment.OpenConnectionAsync();
+                await using var cmdOut = new NpgsqlCommand(
+                    "SELECT payload::text FROM outbox_events WHERE event_type = 'registration.requested' AND entity_id = @eid ORDER BY seq_id DESC LIMIT 1;", conn);
+                cmdOut.Parameters.AddWithValue("eid", enrId.ToString("D"));
+                string payload = (string)(await cmdOut.ExecuteScalarAsync())!;
+                return (enrId, payload);
+            }
+
+            var (enrDupEnr, payloadDupEnr) = await CreateRegistrationAsync(cDupEnr, grp1, opDupEnr);
+            var (enrDupDisc, payloadDupDisc) = await CreateRegistrationAsync(cDupDisc, grp2, opDupDisc);
+            var (enrExpRej, payloadExpRej) = await CreateRegistrationAsync(cExpRej, grp1, opExpRej);
+
+            // Імітуємо попередній запис у decanate_roster + прострочений held для сценарію відмови
+            await using (var conn = await TestEnvironment.OpenConnectionAsync())
+            {
+                await using (var preRoster = new NpgsqlCommand(@"
+                    INSERT INTO enrollment_requests (id, student_id, group_id, status, created_at, finished_at, execution_channel)
+                    VALUES (@r1, @s1, @g1, 'done', NOW(), NOW(), 'dpc_queue'),
+                           (@r2, @s2, @g1, 'done', NOW(), NOW(), 'dpc_queue');
+
+                    INSERT INTO decanate_roster (request_id, student_id, group_id, discipline_id, ects, enrollment_id, assignment_type, created_at)
+                    VALUES (@r1, @s1, @g1, @disc, 3.0, @eid1, 'joint_web_enrollment', NOW()),
+                           (@r2, @s2, @g1, @disc, 3.0, NULL, 'primary_roster', NOW());
+
+                    UPDATE enrollment SET created_at = NOW() - INTERVAL '2 hours', expires_at = NOW() - INTERVAL '1 hour' WHERE id = @eid3;", conn))
+                {
+                    preRoster.Parameters.AddWithValue("r1", Guid.NewGuid());
+                    preRoster.Parameters.AddWithValue("r2", Guid.NewGuid());
+                    preRoster.Parameters.AddWithValue("s1", studDupEnr);
+                    preRoster.Parameters.AddWithValue("s2", studDupDisc);
+                    preRoster.Parameters.AddWithValue("g1", grp1);
+                    preRoster.Parameters.AddWithValue("disc", disc);
+                    preRoster.Parameters.AddWithValue("eid1", enrDupEnr);
+                    preRoster.Parameters.AddWithValue("eid3", enrExpRej);
+                    await preRoster.ExecuteNonQueryAsync();
+                }
+            }
+
+            var worker = _baseFactory.Services.GetRequiredService<KafkaRegistrationWorkerService>();
+            Assert.True(await worker.ProcessMessageAsync(payloadDupEnr));
+            Assert.True(await worker.ProcessMessageAsync(payloadDupDisc));
+            Assert.True(await worker.ProcessMessageAsync(payloadExpRej));
+
+            // 1. duplicate_enrollment + accepted -> succeeded + confirmed без 25P02
+            using var opDoc1 = JsonDocument.Parse(await cDupEnr.GetStringAsync($"/v1/operations/{opDupEnr:D}"));
+            Assert.Equal("succeeded", opDoc1.RootElement.GetProperty("status").GetString());
+            using var enrDoc1 = JsonDocument.Parse(await cDupEnr.GetStringAsync($"/v1/enrollments/{enrDupEnr:D}"));
+            Assert.Equal("confirmed", enrDoc1.RootElement.GetProperty("status").GetString());
+
+            // 2. duplicate_discipline для іншого enrollment + accepted -> savepoint rollback без 25P02 -> failed зі збереженням effect_id
+            using var opDoc2 = JsonDocument.Parse(await cDupDisc.GetStringAsync($"/v1/operations/{opDupDisc:D}"));
+            Assert.Equal("failed", opDoc2.RootElement.GetProperty("status").GetString());
+            Assert.False(string.IsNullOrWhiteSpace(opDoc2.RootElement.GetProperty("result").GetProperty("effect_id").GetString()));
+
+            // 3. expired held + external rejected -> result.enrollment_status = "expired" (не жорстко "held")
+            using var opDoc3 = JsonDocument.Parse(await cExpRej.GetStringAsync($"/v1/operations/{opExpRej:D}"));
+            Assert.Equal("failed", opDoc3.RootElement.GetProperty("status").GetString());
+            Assert.Equal("expired", opDoc3.RootElement.GetProperty("result").GetProperty("enrollment_status").GetString());
+        }
+        finally
+        {
+            await TestEnvironment.CleanupTestDataAsync(studDupEnr, grp1, disc);
+            await TestEnvironment.CleanupTestDataAsync(studDupDisc, grp2, disc);
+            await TestEnvironment.CleanupTestDataAsync(studExpRej, grp1, disc);
+        }
+    }
 }

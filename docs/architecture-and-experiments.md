@@ -209,7 +209,7 @@ sequenceDiagram
     API->>DB: TX: operations(pending) + outbox_events(registration.requested)
     API-->>Client: 202 Accepted (Location: /v1/operations/{op}, Retry-After: 2)
     Pub->>DB: SELECT ... WHERE published_at IS NULL FOR UPDATE SKIP LOCKED
-    Pub->>Kafka: ProduceAsync(key=student_id, event_id=id)
+    Pub->>Kafka: ProduceAsync(key=entity_id, event_id=id)
     Pub->>DB: UPDATE outbox_events SET published_at = NOW()
     Kafka-->>Worker: ConsumeAsync (group=decanate-registration-worker)
     Worker->>DB: Перевірка processed_messages (skip якщо вже оброблено)
@@ -221,8 +221,8 @@ sequenceDiagram
 ```
 
 - **Гарантії узгодженості та захисту**:
-  - У межах транзакції `CreateEnrollmentAsync` додатково записуються `enrollment.created` та (при `available == 0`) `group.full` з `partition_key = student_id`.
-  - Під час `operations.status IN ('pending', 'running')` спроби `PATCH /v1/enrollments/{id}` або `POST .../cancel` відхиляються з `409 Conflict` (`registration_in_progress`), а фонове прострочення `ExpireStaleHeldEnrollmentsAsync` пропускає такі записи.
+  - У межах транзакції `CreateEnrollmentAsync` додатково записуються `enrollment.created` та (при `available == 0`) `group.full` із ключем партиціонування `entity_id`.
+  - Під час `operations.status IN ('pending', 'running')` спроби `PATCH /v1/enrollments/{id}`, `POST .../confirm` або `POST .../cancel` відхиляються з `409 Conflict` (`registration_in_progress`), а фонове прострочення `ExpireStaleHeldEnrollmentsAsync` пропускає такі записи; також взаємно блокується одночасна реєстрація того самого `enrollment_id` через Ray (`dpc_queue`) та Kafka (`kafka_outbox`).
   - Читання чужої або відсутньої операції `GET /v1/operations/{op}` повертає `404`.
   - При `503 Service Unavailable` від `external-sim` (`SIM_ERROR_SHARE=0.05` або `/admin/unavailable?seconds=3`) `kafka-worker` витримує `Retry-After` і виконує повторний запит з тим самим `Idempotency-Key`, **не позначаючи операцію `failed` до отримання остаточного рішення**.
   - Предметна відмова симулятора (`rejected`, наприклад `«Академічна заборгованість»`) фіксує `operations.status = failed`, створює `notifications(kind='registration.failed')`, зберігає запис у стані `held` без створення рядка в `decanate_roster`.

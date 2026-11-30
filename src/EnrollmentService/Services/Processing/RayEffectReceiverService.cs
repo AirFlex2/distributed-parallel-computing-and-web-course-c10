@@ -40,6 +40,7 @@ public sealed class RayEffectReceiverService
     private readonly GroupRepository _groupRepo;
     private readonly EnrollmentRepository _enrollmentRepo;
     private readonly DecanateRepository _decanateRepo;
+    private readonly OperationRepository _operationRepo;
     private readonly IDbConnectionFactory _connectionFactory;
     private readonly MetricsCollector _metrics;
     private readonly ServiceOptions _options;
@@ -56,7 +57,8 @@ public sealed class RayEffectReceiverService
         IDbConnectionFactory connectionFactory,
         MetricsCollector metrics,
         ServiceOptions options,
-        IWebEnrollmentNotifier webNotifier)
+        IWebEnrollmentNotifier webNotifier,
+        OperationRepository? operationRepo = null)
     {
         _requestRepo = requestRepo;
         _groupRepo = groupRepo;
@@ -66,6 +68,7 @@ public sealed class RayEffectReceiverService
         _metrics = metrics;
         _options = options;
         _webNotifier = webNotifier;
+        _operationRepo = operationRepo ?? new OperationRepository(connectionFactory);
     }
 
     public async Task<RayEffectApplyResponse> ApplyEffectAsync(
@@ -263,6 +266,13 @@ public sealed class RayEffectReceiverService
                         await tx.RollbackAsync(cancellationToken);
                         return await RecordRejectedDecisionAsync(
                             req, $"Навчальна група '{group.Id}' закрита працівником деканату (closed = true).", cancellationToken);
+                    }
+
+                    if (await _operationRepo.HasActiveOperationForEnrollmentAsync(targetEnrollmentId.Value, conn, tx, cancellationToken))
+                    {
+                        await tx.RollbackAsync(cancellationToken);
+                        return await RecordRejectedDecisionAsync(
+                            req, $"Для Web-запису '{targetEnrollmentId.Value}' вже виконується активна асинхронна операція реєстрації через Kafka Outbox.", cancellationToken);
                     }
 
                     var finishedAtUtcJoint = DateTimeOffset.UtcNow;

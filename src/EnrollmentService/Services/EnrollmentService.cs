@@ -458,6 +458,16 @@ public sealed class EnrollmentService : IWebEnrollmentConfirmationService
                 return ServiceResult<WebEnrollmentResponseDto>.Ok(updatedFromRoster ?? enrollment with { Status = "confirmed", Version = enrollment.Version + 1 });
             }
 
+            if (await _operationRepo.HasActiveOperationForEnrollmentAsync(enrollmentId, conn, tx, cancellationToken))
+            {
+                await tx.RollbackAsync(cancellationToken);
+                return ServiceResult<WebEnrollmentResponseDto>.Failure(
+                    StatusCodes.Status409Conflict,
+                    "registration_in_progress",
+                    "Підтвердження заблоковане на час зовнішньої реєстрації",
+                    "Для цього запису вже виконується асинхронна реєстрація у відомості деканату; до завершення операції резервування не може бути змінене або прострочене.");
+            }
+
             if (enrollment.Status == "expired" || enrollment.ExpiresAt < DateTimeOffset.UtcNow)
             {
                 // Атомарне звільнення простроченого запису без взаємоблокувань

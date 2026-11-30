@@ -26,7 +26,7 @@ flowchart LR
     Nginx -->|"/v1/enrollment-requests,<br>/v1/compute, /v1/reports, /metrics"| AppA["app-a (Черга + Reports API)"]
     WebNodes --> Postgres[("PostgreSQL 16 :5432<br>outbox_events, operations,<br>notifications, spark_report_runs")]
     Postgres --> Publisher["outbox-publisher (.NET --publisher)"]
-    Publisher -->|"Kafka domain-events<br>(3 партиції, key=student_id)"| Kafka["Apache Kafka 3.9 (KRaft)"]
+    Publisher -->|"Kafka domain-events<br>(3 партиції, key=entity_id)"| Kafka["Apache Kafka 3.9 (KRaft)"]
     Kafka --> Worker["kafka-worker (.NET --worker)<br>+ processed_messages"]
     Worker -->|"POST /registrations + Idempotency-Key"| ExtSim["external-sim :8090<br>(FastAPI /registrations)"]
     Worker -->|"decanate_roster + notifications"| Postgres
@@ -191,8 +191,8 @@ docker compose up -d --force-recreate app-a app-b; docker compose restart nginx
 | **Web О3.2** | `Endpoints/EnrollmentEndpoints.cs`, `Services/EnrollmentService.cs`, `Repositories/EnrollmentRepository.cs` | Фільтрація за власником, однаковий `404`, `PATCH` (`If-Match`/`ETag`, перевірка `decanate_roster` та простроченого `held` -> `409`), `422` при підміні полів, `staff`-захист `/close` (`403` для `user`) |
 | **Web О3.3** | `Extensions/ServiceCollectionExtensions.cs`, `Program.cs`, `client/api.js` | Web Bearer-токен зберігається в `sessionStorage`, передається через `Authorization` і видаляється при `logout`; CORS дозволяє лише явно задані origin (`*` заборонено), `Vary: Origin`, облік `OPTIONS` |
 | **Web О3.4** | `client/index.html`, `client/api.js` | Повторно виконуваний 7-кроковий `runWebLab3Scenario()` на `:3000`: 2 послідовні прогони в реальному браузері (`7/7` перевірок, `0` помилок) + CORS-перевірки у `verify_all.ps1` |
-| **Web О4.1** | `migrations/014_*.sql`, `Repositories/OutboxRepository.cs`, `Services/OutboxPublisherService.cs`, `configs/kafka/topics.sh` | Атомарний запис бізнес-стану й `outbox_events` (`enrollment.created`, `group.full`, `registration.requested`); публікація в Kafka `domain-events` (3 партиції, ключ `student_id`) із `published_at` |
-| **Web О4.2** | `Endpoints/EnrollmentEndpoints.cs`, `Endpoints/OperationEndpoints.cs`, `Services/RegistrationOperationService.cs`, `Repositories/OperationRepository.cs` | `POST /registrations` повертає `202` + `Location: /v1/operations/{op}` + `Retry-After`; ідемпотентний повтор через `app-b`; `GET /v1/operations/{op}` (`pending`/`running`/`succeeded`/`failed`, `404` чужому користувачу); `PATCH`/`cancel` під час активної операції -> `409` |
+| **Web О4.1** | `Endpoints/EnrollmentEndpoints.cs`, `Endpoints/OperationEndpoints.cs`, `Services/RegistrationOperationService.cs`, `Repositories/OperationRepository.cs` | `POST /registrations` повертає `202` + `Location: /v1/operations/{op}` + `Retry-After`; ідемпотентний повтор через `app-b`; `GET /v1/operations/{op}` (`pending`/`running`/`succeeded`/`failed`, `404` чужому користувачу); `PATCH`/`cancel`/`/confirm` під час активної операції -> `409` |
+| **Web О4.2** | `migrations/014_*.sql`, `Repositories/OutboxRepository.cs`, `Services/OutboxPublisherService.cs`, `configs/kafka/topics.sh` | Атомарний запис бізнес-стану й `outbox_events` (`enrollment.created`, `group.full`, `registration.requested`); публікація в Kafka `domain-events` (3 партиції, ключ `entity_id`) із `published_at` |
 | **Web О4.3** | `external-sim/app.py`, `Services/KafkaRegistrationWorkerService.cs`, `Repositories/OperationRepository.cs` | `external-sim` (`1000–5000` мс, `10%` відмов, `5%` `503`); воркер фіксує `decanate_roster`, `enrollment=confirmed`, `notifications` (`registration.succeeded`/`failed`) і `processed_messages` в одній транзакції |
 | **Web О4.4** | `Services/FaultInjector.cs`, `Services/OutboxPublisherService.cs`, `Services/KafkaRegistrationWorkerService.cs`, `tests/EnrollmentService.Tests/WebLab4AsyncOutboxTests.cs` | Спрацювання `publisher_before_send` (перепублікація того самого `event_id`), `after_external_before_commit` (повторний ключ у `external-sim`, 1 ефект і 1 запис у відомості) та `503 Retry-After` (`2` ретраї без позначення `failed`) |
 | **Web О4.5** | `client/index.html`, `client/api.js` | Негайне блокування кнопок операції (`у виконанні`), опитування `/v1/operations/{op}` з урахуванням `Retry-After`, відображення фінального `succeeded`/`failed`, сценарій `runWebLab4Scenario()` (`7/7` у Chromium і Node) |
@@ -253,7 +253,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_all.ps1
 
 | Експеримент / Перевірка | Зафіксований результат |
 | :--- | :--- |
-| **OpenAPI та xUnit** | Spectral CLI: `0` помилок / `0` попереджень; `dotnet test`: `214/214` (`Passed=214, Failed=0, Skipped=0`) |
+| **OpenAPI та xUnit** | Spectral CLI: `0` помилок / `0` попереджень; `dotnet test`: `217/217` (`Passed=217, Failed=0, Skipped=0`) |
 | **Web О2.1 (500 студентів на 25 місць)** | `500` конкурентних запитів на `app-a`/`app-b` за `0.762 с`: `25×201` (`app-a=12, app-b=13`) + `475×409`, `0` інших, `available=0, taken=25/25, invariant_holds=true` |
 | **Web О2.2–О2.4 (ідемпотентність і збій)** | Повтор `Idempotency-Key` після збою `after_commit_before_response` через другий примірник повертає збережений `201 Created` без дубля |
 | **Web ЛР3 (`runWebLab3Scenario()`, `:3000`)** | 2 послідовні прогони в реальному браузері (`7/7` перевірок кожен, очищення запису і відновлення сесії `student-1`) + `24` CORS-перевірки (`0` збоїв) |
@@ -269,7 +269,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_all.ps1
 
 - **Відтворення збоїв Web ЛР2/ЛР4 та РПО ЛР3**:
   - **Збій `after_commit_before_response` (Web О2.3)** та **`after_effect_before_ack` (РПО О3.4)**: увімкнути `FAULTS=on` і `ALLOW_TEST_OVERRIDES=true` на `app-a`/`app-b`, створити `faults/after_commit_before_response` або `faults/after_effect_before_ack`, зафіксувати `fault.hit` і ідемпотентний повтор.
-  - **Збої `publisher_before_send` та `after_external_before_commit` (Web О4.4)**: увімкнути `FAULTS=on` на `outbox-publisher` і `kafka-worker`, створити `faults/publisher_before_send` (аварійний вихід `137` до Kafka `ProduceAsync`, автоперезапуск і публікація того самого `event_id`) або `faults/after_external_before_commit` (`exit 137` після `200 OK` від `external-sim` до транзакції БД, ретрай через `Idempotency-Key` з `"event": "repeat"` і 1 записом у відомості).
+  - **Збої `publisher_before_send` та `after_external_before_commit` (Web О4.4)**: увімкнути `FAULTS=on` на `publisher` і `worker`, створити `faults/publisher_before_send` (аварійний вихід `137` до Kafka `ProduceAsync`, автоперезапуск і публікація того самого `event_id`) або `faults/after_external_before_commit` (`exit 137` після `200 OK` від `external-sim` до транзакції БД, ретрай через `Idempotency-Key` з `"event": "repeat"` і 1 записом у відомості).
   - **Тимчасова недоступність зовнішньої системи (`503`)**: `POST http://127.0.0.1:8090/admin/unavailable?seconds=3`.
   - **Відмова Spark-воркера (РПО О4.5)**: під час активної задачі на `main` виконати `docker compose kill spark-worker-1`, переконатися в `state=done` і `diffs=0`, потім повернути воркер через `docker compose up -d spark-worker-1`.
   - **Вимкнення та відновлення**: видалити залишкові файли в `faults/`, повернути `FAULTS=off` і `ALLOW_TEST_OVERRIDES=false`, перестворити змінені контейнери через `docker compose up -d --force-recreate`.

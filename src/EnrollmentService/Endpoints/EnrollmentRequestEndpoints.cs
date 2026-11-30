@@ -22,6 +22,7 @@ public static class EnrollmentRequestEndpoints
             EnrollmentRequestRepository requestRepo,
             GroupRepository groupRepo,
             EnrollmentRepository enrollmentRepo,
+            OperationRepository operationRepo,
             IDbConnectionFactory connectionFactory,
             ServiceOptions opts) =>
         {
@@ -205,7 +206,58 @@ public static class EnrollmentRequestEndpoints
 
                 await using var conn = await connectionFactory.OpenConnectionAsync(httpContext.RequestAborted);
 
-                bool inserted = await requestRepo.TryInsertQueuedRequestAsync(item, conn, httpContext.RequestAborted);
+                bool inserted;
+                if (enrollmentId.HasValue)
+                {
+                    await using var tx = await conn.BeginTransactionAsync(httpContext.RequestAborted);
+                    try
+                    {
+                        // Серіалізуємо прийняття пов'язаного enrollment під блокуванням студента проти перегонів із Kafka Outbox
+                        await enrollmentRepo.GetStudentForUpdateAsync(studentId, conn, tx, httpContext.RequestAborted);
+
+                        if (await operationRepo.HasActiveOperationForEnrollmentAsync(enrollmentId.Value, conn, tx, httpContext.RequestAborted))
+                        {
+                            await tx.RollbackAsync(httpContext.RequestAborted);
+                            return ProblemDetailsMapper.CreateProblemResult(
+                                httpContext, opts,
+                                StatusCodes.Status409Conflict,
+                                "Реєстрація через Kafka вже виконується",
+                                $"Для Web-запису '{enrollmentId.Value}' вже виконується активна асинхронна операція реєстрації через Kafka Outbox.",
+                                "registration_in_progress");
+                        }
+
+                        if (await requestRepo.HasActiveDpcQueueRequestForEnrollmentAsync(enrollmentId.Value, conn, tx, httpContext.RequestAborted))
+                        {
+                            await tx.RollbackAsync(httpContext.RequestAborted);
+                            return ProblemDetailsMapper.CreateProblemResult(
+                                httpContext, opts,
+                                StatusCodes.Status409Conflict,
+                                "Реєстрація через РПО вже виконується",
+                                $"Для Web-запису '{enrollmentId.Value}' вже існує активна заявка в черзі РПО (queued/processing).",
+                                "active_registration_in_progress");
+                        }
+
+                        inserted = await requestRepo.TryInsertQueuedRequestAsync(item, conn, tx, httpContext.RequestAborted);
+                        if (inserted)
+                        {
+                            await tx.CommitAsync(httpContext.RequestAborted);
+                        }
+                        else
+                        {
+                            await tx.RollbackAsync(httpContext.RequestAborted);
+                        }
+                    }
+                    catch
+                    {
+                        await tx.RollbackAsync(httpContext.RequestAborted);
+                        throw;
+                    }
+                }
+                else
+                {
+                    inserted = await requestRepo.TryInsertQueuedRequestAsync(item, conn, httpContext.RequestAborted);
+                }
+
                 if (!inserted)
                 {
                     ExistingRequestRecord? existing = null;

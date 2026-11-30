@@ -211,12 +211,45 @@ public sealed class EnrollmentRequestRepository
             actRecordedInRoster);
     }
 
+    public async Task<bool> HasActiveDpcQueueRequestForEnrollmentAsync(
+        Guid enrollmentId,
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        CancellationToken cancellationToken = default)
+    {
+        await using var cmd = new NpgsqlCommand(@"
+            SELECT EXISTS(
+                SELECT 1
+                FROM enrollment_requests
+                WHERE (enrollment_id = @eid OR requested_enrollment_id = @eid)
+                  AND execution_channel = 'dpc_queue'
+                  AND status IN ('queued', 'processing')
+            );", conn, tx);
+        cmd.Parameters.AddWithValue("eid", enrollmentId);
+
+        var result = await cmd.ExecuteScalarAsync(cancellationToken);
+        return result is true;
+    }
+
     public async Task<bool> TryInsertQueuedRequestAsync(
         QueuedRequestItem item,
         NpgsqlConnection conn,
+        CancellationToken cancellationToken = default) =>
+        await TryInsertQueuedRequestAsync(item, conn, null, cancellationToken);
+
+    public async Task<bool> TryInsertQueuedRequestAsync(
+        QueuedRequestItem item,
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx,
         CancellationToken cancellationToken = default)
     {
         Guid? effectiveRequestedEnrollmentId = item.RequestedEnrollmentId ?? item.EnrollmentId;
+        const string SavepointName = "sp_try_insert_req";
+
+        if (tx != null)
+        {
+            await tx.SaveAsync(SavepointName, cancellationToken);
+        }
 
         try
         {
@@ -227,7 +260,7 @@ public sealed class EnrollmentRequestRepository
                     @id, @studentId, @groupId, 'queued', @createdAt, @idempotencyKey, @payloadHash, @enrollmentId, @requestedEnrollmentId
                 )
                 ON CONFLICT (id) DO NOTHING
-                RETURNING id;", conn);
+                RETURNING id;", conn, tx);
             insertCmd.Parameters.AddWithValue("id", item.Id);
             insertCmd.Parameters.AddWithValue("studentId", item.StudentId);
             insertCmd.Parameters.AddWithValue("groupId", item.GroupId);
@@ -250,43 +283,74 @@ public sealed class EnrollmentRequestRepository
             });
 
             var result = await insertCmd.ExecuteScalarAsync(cancellationToken);
+            if (tx != null)
+            {
+                await tx.ReleaseAsync(SavepointName, cancellationToken);
+            }
             return result != null;
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.ForeignKeyViolation &&
                                            string.Equals(ex.ConstraintName, "enrollment_requests_enrollment_id_fkey", StringComparison.OrdinalIgnoreCase))
         {
+            if (tx != null)
+            {
+                await tx.RollbackAsync(SavepointName, cancellationToken);
+            }
+
             // Якщо тільки enrollment_id не існує в enrollment (FK порушено), зберігаємо запис із enrollment_id = NULL,
             // але ОБОВ'ЯЗКОВО зберігаємо requested_enrollment_id, щоб воркер у транзакції надійно виявив невалідний зв'язок
-            await using var fallbackCmd = new NpgsqlCommand(@"
-                INSERT INTO enrollment_requests (
-                    id, student_id, group_id, status, created_at, idempotency_key, request_payload_hash, enrollment_id, requested_enrollment_id
-                ) VALUES (
-                    @id, @studentId, @groupId, 'queued', @createdAt, @idempotencyKey, @payloadHash, NULL, @requestedEnrollmentId
-                )
-                ON CONFLICT (id) DO NOTHING
-                RETURNING id;", conn);
-            fallbackCmd.Parameters.AddWithValue("id", item.Id);
-            fallbackCmd.Parameters.AddWithValue("studentId", item.StudentId);
-            fallbackCmd.Parameters.AddWithValue("groupId", item.GroupId);
-            fallbackCmd.Parameters.AddWithValue("createdAt", item.CreatedAtUtc);
-            fallbackCmd.Parameters.Add(new NpgsqlParameter("idempotencyKey", NpgsqlTypes.NpgsqlDbType.Text)
+            try
             {
-                Value = (object?)item.IdempotencyKey ?? DBNull.Value
-            });
-            fallbackCmd.Parameters.Add(new NpgsqlParameter("payloadHash", NpgsqlTypes.NpgsqlDbType.Text)
-            {
-                Value = (object?)item.RequestPayloadHash ?? DBNull.Value
-            });
-            fallbackCmd.Parameters.Add(new NpgsqlParameter("requestedEnrollmentId", NpgsqlTypes.NpgsqlDbType.Uuid)
-            {
-                Value = (object?)effectiveRequestedEnrollmentId ?? DBNull.Value
-            });
+                await using var fallbackCmd = new NpgsqlCommand(@"
+                    INSERT INTO enrollment_requests (
+                        id, student_id, group_id, status, created_at, idempotency_key, request_payload_hash, enrollment_id, requested_enrollment_id
+                    ) VALUES (
+                        @id, @studentId, @groupId, 'queued', @createdAt, @idempotencyKey, @payloadHash, NULL, @requestedEnrollmentId
+                    )
+                    ON CONFLICT (id) DO NOTHING
+                    RETURNING id;", conn, tx);
+                fallbackCmd.Parameters.AddWithValue("id", item.Id);
+                fallbackCmd.Parameters.AddWithValue("studentId", item.StudentId);
+                fallbackCmd.Parameters.AddWithValue("groupId", item.GroupId);
+                fallbackCmd.Parameters.AddWithValue("createdAt", item.CreatedAtUtc);
+                fallbackCmd.Parameters.Add(new NpgsqlParameter("idempotencyKey", NpgsqlTypes.NpgsqlDbType.Text)
+                {
+                    Value = (object?)item.IdempotencyKey ?? DBNull.Value
+                });
+                fallbackCmd.Parameters.Add(new NpgsqlParameter("payloadHash", NpgsqlTypes.NpgsqlDbType.Text)
+                {
+                    Value = (object?)item.RequestPayloadHash ?? DBNull.Value
+                });
+                fallbackCmd.Parameters.Add(new NpgsqlParameter("requestedEnrollmentId", NpgsqlTypes.NpgsqlDbType.Uuid)
+                {
+                    Value = (object?)effectiveRequestedEnrollmentId ?? DBNull.Value
+                });
 
-            var res = await fallbackCmd.ExecuteScalarAsync(cancellationToken);
-            return res != null;
+                var res = await fallbackCmd.ExecuteScalarAsync(cancellationToken);
+                if (tx != null)
+                {
+                    await tx.ReleaseAsync(SavepointName, cancellationToken);
+                }
+                return res != null;
+            }
+            catch (PostgresException fallbackEx) when (fallbackEx.SqlState == PostgresErrorCodes.UniqueViolation)
+            {
+                if (tx != null)
+                {
+                    await tx.RollbackAsync(SavepointName, cancellationToken);
+                    await tx.ReleaseAsync(SavepointName, cancellationToken);
+                }
+                return false;
+            }
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation)
         {
+            if (tx != null)
+            {
+                await tx.RollbackAsync(SavepointName, cancellationToken);
+                await tx.ReleaseAsync(SavepointName, cancellationToken);
+            }
+
             // Глобальний унікальний конфлікт по idempotency_key (idx_enrollment_requests_idempotency_global)
             return false;
         }

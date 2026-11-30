@@ -132,14 +132,15 @@ public sealed class RegistrationOperationService
                     $"Запис із ідентифікатором '{enrollmentId}' не знайдено.");
             }
 
-            if (await _operationRepo.HasActiveOperationForEnrollmentAsync(enrollmentId, conn, tx, cancellationToken))
+            if (await _operationRepo.HasActiveOperationForEnrollmentAsync(enrollmentId, conn, tx, cancellationToken) ||
+                await _requestRepo.HasActiveDpcQueueRequestForEnrollmentAsync(enrollmentId, conn, tx, cancellationToken))
             {
                 await tx.RollbackAsync(cancellationToken);
                 return ServiceResult<OperationResponseDto>.Failure(
                     StatusCodes.Status409Conflict,
                     "active_registration_in_progress",
                     "Активна реєстрація вже виконується",
-                    "Для цього резервування вже існує незавершена операція реєстрації (pending або running).");
+                    "Для цього резервування вже існує незавершена операція реєстрації (у черзі РПО або Kafka).");
             }
 
             // Перевіряємо наявність запису у decanate_roster (запобігаємо дублюванню підтвердження)

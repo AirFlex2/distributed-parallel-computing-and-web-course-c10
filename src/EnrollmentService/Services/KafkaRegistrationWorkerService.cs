@@ -237,14 +237,19 @@ public sealed class KafkaRegistrationWorkerService
                 {
                     await MarkOperationFailedInTxAsync(
                         op, requestId, enrollmentId, userId, studentId, groupId, disciplineId,
-                        "entity_missing", "Не знайдено студента, групу або резервування при фіксації результату.",
-                        eventId, nowUtc, connFinal, txFinal, cancellationToken);
+                        enrollment?.Status ?? "unknown", "entity_missing", "Не знайдено студента, групу або резервування при фіксації результату.",
+                        eventId, nowUtc, connFinal, txFinal, cancellationToken, externalDecision.EffectId);
                     await txFinal.CommitAsync(cancellationToken);
                     return true;
                 }
 
                 // Повторне перехоплення конфліктів предметної області (наприклад, інша група тієї ж дисципліни у відомості)
+                // через PostgreSQL SAVEPOINT, щоб унікальний конфлікт не переводив транзакцію txFinal у стан 25P02.
                 string finalEnrollmentStatus = enrollment.Status;
+                bool shouldCompleteSuccess = true;
+                const string RosterSavepoint = "sp_roster_insert";
+                await txFinal.SaveAsync(RosterSavepoint, cancellationToken);
+
                 try
                 {
                     await _decanateRepo.InsertRosterEntryAsync(
@@ -260,6 +265,52 @@ public sealed class KafkaRegistrationWorkerService
                         txFinal,
                         cancellationToken);
 
+                    await txFinal.ReleaseAsync(RosterSavepoint, cancellationToken);
+                }
+                catch (DecanateConflictException dce)
+                {
+                    await txFinal.RollbackAsync(RosterSavepoint, cancellationToken);
+                    await txFinal.ReleaseAsync(RosterSavepoint, cancellationToken);
+
+                    // PostgreSQL при дублі існуючого рядка може першим спрацювати на uq_decanate_roster_student_discipline
+                    // замість uq_decanate_roster_enrollment_id, тому перевіряємо наявність у відомості саме цього enrollment_id.
+                    await using var sameEnrCmd = new NpgsqlCommand(
+                        "SELECT COUNT(*) FROM decanate_roster WHERE enrollment_id = @eid;", connFinal, txFinal);
+                    sameEnrCmd.Parameters.AddWithValue("eid", enrollmentId);
+                    long sameEnrCount = (long)(await sameEnrCmd.ExecuteScalarAsync(cancellationToken) ?? 0L);
+
+                    if (sameEnrCount > 0 || string.Equals(dce.ConflictType, "duplicate_enrollment", StringComparison.Ordinal))
+                    {
+                        // Запис для цього enrollment_id уже є у відомості, а зовнішній симулятор успішно підтвердив дію —
+                        // завершуємо операцію ідемпотентно як succeeded без помилкового failed.
+                        StructuredJsonLogger.LogEvent(_options.InstanceId, "worker_roster_already_present_for_enrollment", new Dictionary<string, object?>
+                        {
+                            ["operation_id"] = operationId.ToString("D"),
+                            ["enrollment_id"] = enrollmentId.ToString("D"),
+                            ["conflict_type"] = dce.ConflictType,
+                            ["effect_id"] = externalDecision.EffectId
+                        });
+                    }
+                    else
+                    {
+                        shouldCompleteSuccess = false;
+                        StructuredJsonLogger.LogEvent(_options.InstanceId, "worker_roster_conflict_after_external_accept", new Dictionary<string, object?>
+                        {
+                            ["operation_id"] = operationId.ToString("D"),
+                            ["enrollment_id"] = enrollmentId.ToString("D"),
+                            ["conflict_type"] = dce.ConflictType,
+                            ["effect_id"] = externalDecision.EffectId
+                        });
+
+                        await MarkOperationFailedInTxAsync(
+                            op, requestId, enrollmentId, userId, studentId, enrollment.GroupId, enrollment.DisciplineId,
+                            enrollment.Status, dce.ConflictType, dce.Message,
+                            eventId, nowUtc, connFinal, txFinal, cancellationToken, externalDecision.EffectId);
+                    }
+                }
+
+                if (shouldCompleteSuccess)
+                {
                     if (string.Equals(enrollment.Status, "held", StringComparison.Ordinal))
                     {
                         int nextVersion = enrollment.Version + 1;
@@ -344,19 +395,14 @@ public sealed class KafkaRegistrationWorkerService
 
                     await _operationRepo.InsertProcessedMessageAsync(HandlerId, eventId, nowUtc, connFinal, txFinal, cancellationToken);
                 }
-                catch (DecanateConflictException dce)
-                {
-                    await MarkOperationFailedInTxAsync(
-                        op, requestId, enrollmentId, userId, studentId, enrollment.GroupId, enrollment.DisciplineId,
-                        dce.ConflictType, dce.Message,
-                        eventId, nowUtc, connFinal, txFinal, cancellationToken);
-                }
             }
             else
             {
                 string reason = string.IsNullOrWhiteSpace(externalDecision.Reason)
                     ? "Академічна заборгованість"
                     : externalDecision.Reason!;
+
+                string finalEnrollmentStatus = enrollment?.Status ?? "unknown";
 
                 // Якщо резервування held вже прострочене на момент фіксації предметної відмови, звільняємо місце атомарно
                 if (enrollment != null && string.Equals(enrollment.Status, "held", StringComparison.Ordinal) && enrollment.ExpiresAt < nowUtc)
@@ -371,12 +417,13 @@ public sealed class KafkaRegistrationWorkerService
                     {
                         await _groupRepo.IncrementAvailableAsync(enrollment.GroupId, connFinal, txFinal, cancellationToken);
                         await _enrollmentRepo.UpdateStudentStatsAsync(studentId, -1, -enrollment.Ects, connFinal, txFinal, cancellationToken);
+                        finalEnrollmentStatus = "expired";
                     }
                 }
 
                 await MarkOperationFailedInTxAsync(
                     op, requestId, enrollmentId, userId, studentId, groupId, disciplineId,
-                    "decanate_rejected", reason,
+                    finalEnrollmentStatus, "decanate_rejected", reason,
                     eventId, nowUtc, connFinal, txFinal, cancellationToken);
             }
 
@@ -407,13 +454,15 @@ public sealed class KafkaRegistrationWorkerService
         string studentId,
         string groupId,
         string disciplineId,
+        string enrollmentStatus,
         string errorCode,
         string reason,
         Guid eventId,
         DateTimeOffset nowUtc,
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? externalEffectId = null)
     {
         await UpsertAppliedEffectAsync(
             requestId, studentId, groupId, "rejected", reason, null, false, conn, tx, cancellationToken);
@@ -424,16 +473,16 @@ public sealed class KafkaRegistrationWorkerService
         var failedResult = new OperationResultDto(
             "failed",
             enrollmentId.ToString("D"),
-            "held",
+            enrollmentStatus,
             groupId,
             disciplineId,
-            null,
+            externalEffectId,
             reason);
 
         await _operationRepo.MarkCompletedAsync(
             op.Id,
             "failed",
-            null,
+            externalEffectId,
             JsonSerializer.Serialize(failedResult),
             errorCode,
             reason,
