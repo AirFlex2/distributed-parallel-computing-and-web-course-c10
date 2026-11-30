@@ -40,6 +40,9 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<EnrollmentRequestRepository>();
         services.AddSingleton<DecanateRepository>();
         services.AddSingleton<AuthRepository>();
+        services.AddSingleton<OutboxRepository>();
+        services.AddSingleton<OperationRepository>();
+        services.AddSingleton<SparkReportRepository>();
         return services;
     }
 
@@ -49,6 +52,10 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<EnrollmentService.Services.EnrollmentService>();
         services.AddSingleton<IWebEnrollmentConfirmationService>(sp => sp.GetRequiredService<EnrollmentService.Services.EnrollmentService>());
         services.AddSingleton<IWebEnrollmentNotifier, WebEnrollmentNotifier>();
+        services.AddSingleton<RegistrationOperationService>();
+        services.AddSingleton<OutboxPublisherService>();
+        services.AddSingleton<KafkaRegistrationWorkerService>();
+        services.AddSingleton<SparkReportService>();
         services.AddSingleton<ParallelComputeService>();
         services.AddSingleton<WebAuthService>();
         return services;

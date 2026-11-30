@@ -1,20 +1,20 @@
 openapi: 3.1.0
 info:
-  title: "C10: Запис на вибіркові дисципліни — Спільний контракт API (Web + РПО, ЛР1–ЛР3)"
-  version: "1.3.0"
+  title: "C10: Запис на вибіркові дисципліни — Спільний контракт API (Web + РПО, ЛР1–ЛР4)"
+  version: "1.4.0"
   description: |
     Єдиний контракт API у форматі OpenAPI 3.1 для спільної теми **С10 «Запис на вибіркові дисципліни»**:
-    - **Курс «Обмін даними у Web-застосунках» (ЛР1–ЛР3)**:
-      - **ЛР1 (О1.1–О1.7, Д1.1–Д1.5)** та **ЛР2 (О2.1–О2.4)**: атомарна транзакція `POST /v1/enrollments`, курсорне пагінування, `Idempotency-Key`, контрольовані відмови `/faults`, ретраї клієнта.
-      - **ЛР3 (О3.1–О3.4)**:
-        - Серверна автентифікація з непрозорими Bearer-токенами (`POST /v1/auth/login`, `POST /v1/auth/logout`, `GET /v1/me`) та повною відмовою від довіри до `X-User-Id`;
-        - Об'єктна авторизація власника (`404` для чужих і відсутніх об'єктів, `422` при спробі передати `student_id`/`status` у тілі), `PATCH /v1/enrollments/{id}` та рольовий доступ персоналу (`role: staff`) на `POST /v1/groups/{id}/close`;
-        - Явний CORS із фіксованими origin-ами та сценарій входу/виходу в клієнті.
-    - **Курс «Розподілені та паралельні обчислення» (ЛР1–ЛР3)**:
-      - **ЛР1–ЛР2**: обмежена черга `POST /v1/enrollment-requests`, інваріант `taken <= seats`, метрики Літтла, `SIGTERM`, паралельне чисельне інтегрування `POST /v1/compute`.
-      - **ЛР3 (О3.1–О3.4)**:
-        - Розподілене виконання задач у **Ray** (`ray-head`, `ray-worker`), обмеження кількості незавершених задач (`IN_FLIGHT_LIMIT`) до вибирання з черги;
-        - Відокремлений приймач результатів (Result Receiver) з атомарним журналом ефектів `dpc_applied_effects` за ключем `request_id` та відновленням після `/faults/after_effect_before_ack`.
+    - **Курс «Обмін даними у Web-застосунках» (ЛР1–ЛР4)**:
+      - **ЛР1–ЛР3**: атомарні операції резервування, курсорне пагінування, `Idempotency-Key`, контрольовані відмови `/faults`, ретраї клієнта, непрозорі Bearer-токени, RBAC та явний CORS.
+      - **ЛР4 (О4.1–О4.5)**:
+        - Асинхронна операція реєстрації (`POST /v1/enrollments/{id}/registrations` -> `202` + `Location: /v1/operations/{op}` + `Retry-After`) та перевірка стану власником (`GET /v1/operations/{op}`);
+        - Transactional Outbox (`outbox_events`) + окремий `publisher` у Kafka (KRaft, топік `domain-events`, ключі сутностей, події `enrollment.created`, `group.full`, `registration.requested`, `registration.done`);
+        - Окремий `worker` з ручним підтвердженням offset, дедуплікацією `(handler_id, event_id)`, ідемпотентним викликом симулятора деканату (`external-sim`) з ключем `operation_id`, сповіщеннями у PostgreSQL (`notifications`) та керованими відмовами `publisher_before_send` і `after_external_before_commit`.
+    - **Курс «Розподілені та паралельні обчислення» (ЛР1–ЛР4)**:
+      - **ЛР1–ЛР3**: обмежена черга, інваріант `taken <= seats`, метрики Літтла, `SIGTERM`, паралельне чисельне інтегрування `POST /v1/compute`, Ray (`ray-head`, `ray-worker`), `IN_FLIGHT_LIMIT`, `dpc_applied_effects` та `after_effect_before_ack`.
+      - **ЛР4 (О4.1–О4.5)**:
+        - Генератор відтворюваних Parquet-даних із гарячим ключем (`40%`), розподілений Spark-кластер (`spark-master`, `spark-worker-1`, `spark-worker-2`), API звіту заповненості дисциплін та факультетів (`POST /v1/reports/main/refresh`, `GET /v1/reports/main`) та незалежний еталон без Spark (`GET /v1/reports/main/reference`);
+        - Порівняння режимів `baseline` та `salting` (`explain("formatted")`, метрики стадій) і відновлення при втраті активного виконавця Spark.
 
 servers:
   - url: http://localhost:8080
@@ -78,11 +78,16 @@ components:
       schema:
         type: string
         enum: [app-a, app-b]
-    RetryAfterHeader:
-      description: Рекомендована пауза у секундах перед повторною спробою при переповненні черги (О1.2 РПО)
+    LocationHeader:
+      description: Посилання на створений або асинхронний ресурс
       schema:
         type: string
-      example: "1"
+      example: "/v1/operations/77487d16-84dc-4eb1-834b-c9eb101d7688"
+    RetryAfterHeader:
+      description: Рекомендована пауза у секундах перед повторною спробою або опитуванням операції (О1.2 РПО, О4.1 Web)
+      schema:
+        type: string
+      example: "2"
 
   schemas:
     WebLoginRequest:
@@ -294,6 +299,190 @@ components:
         extra_server_field:
           type: string
           description: Додаткове поле для перевірки ігнорування невідомих полів клієнтом (О1.7)
+
+    OperationResult:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [succeeded, failed]
+        enrollment_id:
+          type: string
+        enrollment_status:
+          type: string
+        group_id:
+          type: string
+        discipline_id:
+          type: string
+        effect_id:
+          type: [string, "null"]
+        reason:
+          type: [string, "null"]
+
+    OperationResponse:
+      type: object
+      required: [id, operation_type, status, version, enrollment_id, request_id, student_id, group_id, created_at, updated_at]
+      properties:
+        id:
+          type: string
+        operation_type:
+          type: string
+          example: "enrollment.registration"
+        status:
+          type: string
+          enum: [pending, running, succeeded, failed]
+        version:
+          type: integer
+        enrollment_id:
+          type: string
+        request_id:
+          type: string
+        student_id:
+          type: string
+        group_id:
+          type: string
+        result:
+          oneOf:
+            - $ref: "#/components/schemas/OperationResult"
+            - type: "null"
+        reason:
+          type: [string, "null"]
+        error:
+          type: [string, "null"]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        started_at:
+          type: [string, "null"]
+          format: date-time
+        finished_at:
+          type: [string, "null"]
+          format: date-time
+
+    SparkReportRefreshRequest:
+      type: object
+      properties:
+        dataset:
+          type: string
+          example: "main"
+        mode:
+          type: string
+          enum: [baseline, salting]
+          default: "baseline"
+        partitions:
+          type: integer
+          minimum: 1
+          maximum: 256
+          default: 16
+        salt_buckets:
+          type: integer
+          minimum: 2
+          maximum: 64
+          default: 8
+
+    SparkReportJob:
+      type: object
+      required: [run_id, dataset, mode, partitions, salt_buckets, state, started_at]
+      properties:
+        run_id:
+          type: string
+        spark_job_id:
+          type: [string, "null"]
+        dataset:
+          type: string
+        mode:
+          type: string
+          enum: [baseline, salting]
+        partitions:
+          type: integer
+        salt_buckets:
+          type: integer
+        state:
+          type: string
+          enum: [running, done, failed]
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: [string, "null"]
+          format: date-time
+        duration_ms:
+          type: [number, "null"]
+        error:
+          type: [string, "null"]
+        plan:
+          type: [string, "null"]
+        stage_metrics:
+          type: [object, "null"]
+
+    SparkReportRow:
+      type: object
+      required: [level, entity_id, title, faculty_id, faculty_name, enrolled_count, capacity, available_seats, occupancy_ratio, occupancy_percent]
+      properties:
+        level:
+          type: string
+          enum: [discipline, faculty]
+        entity_id:
+          type: string
+        code:
+          type: [string, "null"]
+        title:
+          type: string
+        faculty_id:
+          type: string
+        faculty_name:
+          type: string
+        enrolled_count:
+          type: integer
+        capacity:
+          type: integer
+        available_seats:
+          type: integer
+        occupancy_ratio:
+          type: number
+        occupancy_percent:
+          type: number
+
+    SparkReportResponse:
+      type: object
+      required: [job, rows, by_discipline, by_faculty]
+      properties:
+        job:
+          $ref: "#/components/schemas/SparkReportJob"
+        rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/SparkReportRow"
+        by_discipline:
+          type: array
+          items:
+            type: object
+        by_faculty:
+          type: array
+          items:
+            type: object
+
+    SparkReportReferenceResponse:
+      type: object
+      required: [dataset, rows, by_discipline, by_faculty]
+      properties:
+        dataset:
+          type: string
+        rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/SparkReportRow"
+        by_discipline:
+          type: array
+          items:
+            type: object
+        by_faculty:
+          type: array
+          items:
+            type: object
 
     WebEnrollmentListResponse:
       type: object
@@ -1650,23 +1839,17 @@ paths:
     post:
       operationId: registerEnrollmentToDecanate
       tags: [Web, DPC]
-      summary: Асинхронна реєстрація попереднього запису у відомості деканату через чергу РПО (Web C10, стор. 37)
+      summary: Асинхронна операція реєстрації попереднього запису у відомості деканату (Web ЛР4 О4.1–О4.3)
       description: |
-        Спільна наскрізна операція Web + РПО за темою C10. Приймає запис студента у стані held,
-        перевіряє його валідність і ставить у чергу воркерів РПО для внесення до офіційної відомості
-        деканату (decanate_roster) та фіксації статусу confirmed.
+        Спільна асинхронна операція Web + РПО за темою С10. У штатному режимі (`kafka_outbox`) в одній транзакції PostgreSQL створює
+        запис `operations` (`pending`), пов'язану заявку `enrollment_requests`, та подію `registration.requested` у `outbox_events`,
+        після чого `publisher` надсилає подію до Kafka (`domain-events`), а `worker` викликає зовнішній симулятор деканату (`external-sim`)
+        із ключем ідемпотентності `operation_id` та фіксує результат у `decanate_roster`, `enrollment`, `operations` і `notifications`.
 
-        Семантичне розмежування:
-        - POST /v1/enrollments/{id}/registrations — штатна інтеграція Web + РПО (внесення `held`-запису до `decanate_roster` через чергу з переходом у `confirmed`).
-        - POST /v1/enrollments/{id}/confirm — повторна фіксація або завершення переходу `held -> confirmed` лише за наявності запису в `decanate_roster` (інакше повертає `409 roster_registration_required`).
-
-        Якщо запис вже переведено у confirmed, повторний виклик повертає
-        409 Conflict (enrollment_not_held), оскільки запис уже підтверджено і він не може потрапити до відомості двічі.
-
-        Підтримка Idempotency-Key:
-        - При повторі з тим самим Idempotency-Key повертається 202 Accepted зі збереженим requestId і Location
-          як до початку обробки, так і після її завершення (done), без додаткового споживання слотів черги.
-        - При зміні параметрів (студент, запис) повертається 409 Conflict (idempotency_conflict).
+        Підтримка `Idempotency-Key`:
+        - Повтор із тим самим ключем і параметрами (на `app-a` або `app-b`) повертає ту саму операцію (`202 Accepted` + `Location: /v1/operations/{op}`).
+        - Повтор із тим самим ключем та зміненими параметрами тіла повертає `422 Unprocessable Entity` (`idempotency_key_payload_mismatch`), а від іншого користувача — `409 Conflict`.
+        - Повторний запуск нової операції для того самого `enrollment` при вже активній операції (`pending`/`running`) повертає `409 Conflict` (`active_registration_in_progress`).
       x-course: long-operation
       security:
         - webBearerAuth: []
@@ -1682,23 +1865,50 @@ paths:
         - name: Idempotency-Key
           in: header
           required: false
-          description: Необов'язковий ключ ідемпотентності
+          description: Ключ ідемпотентності клієнта (максимум 128 символів)
           schema:
             type: string
+            maxLength: 128
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+            examples:
+              normal:
+                summary: Стандартний запит на реєстрацію у відомості
+                value: {}
       responses:
         "202":
-          description: Заявку прийнято в чергу на обробку
+          description: Асинхронну операцію прийнято
           headers:
             Location:
-              description: URL для опитування стану обробки заявки
-              schema:
-                type: string
+              $ref: "#/components/headers/LocationHeader"
+            Retry-After:
+              $ref: "#/components/headers/RetryAfterHeader"
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/DpcEnrollmentAcceptedResponse"
+                $ref: "#/components/schemas/OperationResponse"
+              example:
+                id: "77487d16-84dc-4eb1-834b-c9eb101d7688"
+                operation_type: "enrollment.registration"
+                status: "pending"
+                version: 1
+                enrollment_id: "8f14e45f-ceea-467a-9a38-1b241d45b001"
+                request_id: "77487d16-84dc-4eb1-834b-c9eb101d7688"
+                student_id: "student-1"
+                group_id: "DISC-DPC-01"
+                result: null
+                reason: null
+                error: null
+                created_at: "2026-11-30T10:00:00Z"
+                updated_at: "2026-11-30T10:00:00Z"
+                started_at: null
+                finished_at: null
         "400":
-          description: Некоректний ідентифікатор запису
+          description: Некоректний ідентифікатор запису або заголовок Idempotency-Key
           content:
             application/problem+json:
               schema:
@@ -1716,24 +1926,119 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
-          description: Запис не перебуває у стані held або вже зареєстрований
+          description: Запис не перебуває у стані held, вже підтверджено, закрито групу або вже триває інша активна операція
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Той самий Idempotency-Key передано з іншими параметрами тіла запиту
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "429":
-          description: Черга запитів переповнена (Backpressure)
+          description: Черга запитів переповнена (Backpressure у режимі dpc_queue)
           headers:
             Retry-After:
-              description: Час очікування перед повтором запиту (секунди)
-              schema:
-                type: integer
+              $ref: "#/components/headers/RetryAfterHeader"
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "503":
           description: Сервіс завершує роботу (SIGTERM)
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/operations/{op}:
+    get:
+      operationId: getAsyncOperationById
+      tags: [Web]
+      summary: Отримання стану асинхронної операції власником (Web ЛР4 О4.1)
+      description: Повертає поточний стан (`pending | running | succeeded | failed`), версію, результат або причину відмови. Доступно виключно власнику операції; чужа операція невідрізненна від неіснуючої (404).
+      security:
+        - webBearerAuth: []
+      parameters:
+        - name: op
+          in: path
+          required: true
+          description: UUID асинхронної операції
+          schema:
+            type: string
+        - $ref: "#/components/parameters/XRequestIdHeader"
+        - $ref: "#/components/parameters/TraceparentHeader"
+      responses:
+        "200":
+          description: Поточний стан операції
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfterHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationResponse"
+              examples:
+                succeeded:
+                  summary: Успішне завершення операції
+                  value:
+                    id: "77487d16-84dc-4eb1-834b-c9eb101d7688"
+                    operation_type: "enrollment.registration"
+                    status: "succeeded"
+                    version: 3
+                    enrollment_id: "8f14e45f-ceea-467a-9a38-1b241d45b001"
+                    request_id: "77487d16-84dc-4eb1-834b-c9eb101d7688"
+                    student_id: "student-1"
+                    group_id: "DISC-DPC-01"
+                    result:
+                      status: "succeeded"
+                      enrollment_id: "8f14e45f-ceea-467a-9a38-1b241d45b001"
+                      enrollment_status: "confirmed"
+                      group_id: "DISC-DPC-01"
+                      discipline_id: "DISC-DPC"
+                      effect_id: "dec-26008ae0d1"
+                      reason: null
+                    reason: null
+                    error: null
+                    created_at: "2026-11-30T10:00:00Z"
+                    updated_at: "2026-11-30T10:00:04Z"
+                    started_at: "2026-11-30T10:00:01Z"
+                    finished_at: "2026-11-30T10:00:04Z"
+                failed:
+                  summary: Предметна відмова симулятора деканату
+                  value:
+                    id: "e4afbaaa-9acb-40d5-a93e-b8961a3707f5"
+                    operation_type: "enrollment.registration"
+                    status: "failed"
+                    version: 3
+                    enrollment_id: "a1b2c3d4-1111-2222-3333-444455556666"
+                    request_id: "e4afbaaa-9acb-40d5-a93e-b8961a3707f5"
+                    student_id: "student-web-o21-488"
+                    group_id: "DISC-DB-01"
+                    result:
+                      status: "failed"
+                      enrollment_id: "a1b2c3d4-1111-2222-3333-444455556666"
+                      enrollment_status: "held"
+                      group_id: "DISC-DB-01"
+                      discipline_id: "DISC-DB"
+                      effect_id: null
+                      reason: "Академічна заборгованість"
+                    reason: "Академічна заборгованість"
+                    error: "Академічна заборгованість"
+                    created_at: "2026-11-30T10:00:00Z"
+                    updated_at: "2026-11-30T10:00:03Z"
+                    started_at: "2026-11-30T10:00:01Z"
+                    finished_at: "2026-11-30T10:00:03Z"
+        "401":
+          description: Відсутній або недійсний Bearer-токен Web-сесії
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Операцію не знайдено або вона належить іншому користувачу
           content:
             application/problem+json:
               schema:
@@ -2367,6 +2672,150 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "504":
           description: Перевищено час очікування завершення дочірніх процесів обчислення
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/reports/main/refresh:
+    post:
+      operationId: refreshMainSparkReport
+      tags: [DPC]
+      summary: Запустити пакетний звіт Apache Spark про заповненість дисциплін та факультетів (РПО ЛР4 О4.2, О4.4)
+      description: Запускає реальне обчислення PySpark через `spark-runner` на кластері Spark (`baseline` або `salting`), зберігаючи стан запуску в PostgreSQL для узгодженості між `app-a` та `app-b`.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SparkReportRefreshRequest"
+            examples:
+              baseline:
+                summary: Базовий запуск без соління
+                value:
+                  dataset: "main"
+                  mode: "baseline"
+                  partitions: 16
+              salting:
+                summary: Запуск із детермінованим солінням гарячого ключа
+                value:
+                  dataset: "main"
+                  mode: "salting"
+                  partitions: 16
+                  salt_buckets: 8
+      responses:
+        "202":
+          description: Пакетний звіт прийнято до виконання
+          headers:
+            Location:
+              $ref: "#/components/headers/LocationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SparkReportJob"
+        "400":
+          description: Некоректні параметри запиту або назва набору даних
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          description: Відсутній або недійсний службовий Bearer-токен РПО
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Інша задача формування звіту вже виконується (report_already_running)
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Непідтримуваний режим (mode) або параметри розбиття Spark
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "503":
+          description: Сервіс запуску Spark тимчасово недоступний
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/reports/main:
+    get:
+      operationId: getMainSparkReport
+      tags: [DPC]
+      summary: Отримати поточний стан, фізичний план, метрики стадій та результат пакетного звіту Spark (РПО ЛР4 О4.2)
+      description: Повертає метадані останнього запуску Spark, фізичний план (`explain("formatted")`), метрики стадій та опубліковані рядки звіту (для `running`/`failed` масив `rows` порожній).
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Стан задачі Spark і опубліковані рядки звіту (для running/failed масив rows порожній — застарілі дані не повертаються)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SparkReportResponse"
+        "401":
+          description: Відсутній або недійсний службовий Bearer-токен РПО
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Звіт ще не запускався
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/reports/main/reference:
+    get:
+      operationId: getMainSparkReportReference
+      tags: [DPC]
+      summary: Незалежний еталонний розрахунок того самого звіту без Spark (PyArrow + Python, РПО ЛР4 О4.3)
+      description: Виконує незалежний від Spark еталонний підрахунок за тими самими Parquet-файлами (`pyarrow` + словники Python) для звірки збігу всіх рядків.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: dataset
+          in: query
+          required: false
+          description: Назва набору даних Parquet (за замовчуванням відповідає останньому запуску звіту)
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Еталонний звіт, обчислений незалежно без Spark
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SparkReportReferenceResponse"
+        "400":
+          description: Некоректна назва набору даних
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          description: Відсутній або недійсний службовий Bearer-токен РПО
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Набір даних Parquet не знайдено
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "503":
+          description: Не вдалося отримати еталонний розрахунок
           content:
             application/problem+json:
               schema:

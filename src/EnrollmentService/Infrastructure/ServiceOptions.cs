@@ -49,6 +49,22 @@ public sealed class ServiceOptions
     public string InternalReceiverUrl { get; set; } = "http://app-a:8080/v1/internal/ray-effect-receiver";
     public string InternalReceiverSecret { get; set; } = "c10-ray-internal-receiver-2026";
 
+    // Web ЛР4 (О4.1–О4.4): Асинхронні операції, Kafka Transactional Outbox та зовнішній симулятор деканату
+    public string KafkaBootstrapServers { get; set; } = "localhost:9094";
+    public string KafkaDomainEventsTopic { get; set; } = "domain-events";
+    public string KafkaWorkerGroupId { get; set; } = "registration-worker";
+    public int OutboxPollIntervalMs { get; set; } = 250;
+    public int OutboxBatchSize { get; set; } = 50;
+    public string ExternalSimUrl { get; set; } = "http://localhost:8090";
+    public int ExternalSimTimeoutMs { get; set; } = 8000;
+    public string RegistrationExecutionMode { get; set; } = "kafka_outbox";
+    public int OperationRetryAfterSeconds { get; set; } = 2;
+
+    // РПО ЛР4 (О4.2–О4.5): Apache Spark batch-звіт та runner
+    public string SparkRunnerUrl { get; set; } = "http://localhost:8095";
+    public string SparkDefaultDataset { get; set; } = "main";
+    public int SparkDefaultPartitions { get; set; } = 16;
+
     public static ServiceOptions FromConfiguration(IConfiguration config)
     {
         var options = new ServiceOptions();
@@ -144,6 +160,42 @@ public sealed class ServiceOptions
             options.InternalReceiverUrl = config["INTERNAL_RECEIVER_URL"]!.Trim();
         if (!string.IsNullOrWhiteSpace(config["INTERNAL_RECEIVER_SECRET"]))
             options.InternalReceiverSecret = config["INTERNAL_RECEIVER_SECRET"]!.Trim();
+
+        if (!string.IsNullOrWhiteSpace(config["KAFKA_BOOTSTRAP_SERVERS"]))
+            options.KafkaBootstrapServers = config["KAFKA_BOOTSTRAP_SERVERS"]!.Trim();
+        if (!string.IsNullOrWhiteSpace(config["KAFKA_DOMAIN_EVENTS_TOPIC"]))
+            options.KafkaDomainEventsTopic = config["KAFKA_DOMAIN_EVENTS_TOPIC"]!.Trim();
+        if (!string.IsNullOrWhiteSpace(config["KAFKA_WORKER_GROUP_ID"]))
+            options.KafkaWorkerGroupId = config["KAFKA_WORKER_GROUP_ID"]!.Trim();
+        if (int.TryParse(config["OUTBOX_POLL_INTERVAL_MS"], out var pollMs) && pollMs >= 25)
+            options.OutboxPollIntervalMs = pollMs;
+        if (int.TryParse(config["OUTBOX_BATCH_SIZE"], out var outboxBatch) && outboxBatch >= 1)
+            options.OutboxBatchSize = outboxBatch;
+        if (!string.IsNullOrWhiteSpace(config["EXTERNAL_SIM_URL"]))
+            options.ExternalSimUrl = config["EXTERNAL_SIM_URL"]!.Trim().TrimEnd('/');
+        if (int.TryParse(config["EXTERNAL_SIM_TIMEOUT_MS"], out var simTimeout) && simTimeout >= 500)
+            options.ExternalSimTimeoutMs = simTimeout;
+
+        string? regModeRaw = config["REGISTRATION_EXECUTION_MODE"]?.Trim().ToLowerInvariant();
+        if (!string.IsNullOrEmpty(regModeRaw))
+        {
+            if (regModeRaw is not ("kafka_outbox" or "dpc_queue"))
+            {
+                throw new InvalidOperationException(
+                    $"Некоректне значення REGISTRATION_EXECUTION_MODE='{config["REGISTRATION_EXECUTION_MODE"]}'. Допустимі значення: 'kafka_outbox' або 'dpc_queue'.");
+            }
+            options.RegistrationExecutionMode = regModeRaw;
+        }
+
+        if (int.TryParse(config["OPERATION_RETRY_AFTER_SECONDS"], out var retryAfter) && retryAfter >= 1)
+            options.OperationRetryAfterSeconds = retryAfter;
+
+        if (!string.IsNullOrWhiteSpace(config["SPARK_RUNNER_URL"]))
+            options.SparkRunnerUrl = config["SPARK_RUNNER_URL"]!.Trim().TrimEnd('/');
+        if (!string.IsNullOrWhiteSpace(config["SPARK_DEFAULT_DATASET"]))
+            options.SparkDefaultDataset = config["SPARK_DEFAULT_DATASET"]!.Trim();
+        if (int.TryParse(config["SPARK_DEFAULT_PARTITIONS"], out var sparkParts) && sparkParts >= 1)
+            options.SparkDefaultPartitions = sparkParts;
 
         bool isProduction = string.Equals(config["ASPNETCORE_ENVIRONMENT"], "Production", StringComparison.OrdinalIgnoreCase)
             || string.Equals(config["DOTNET_ENVIRONMENT"], "Production", StringComparison.OrdinalIgnoreCase);

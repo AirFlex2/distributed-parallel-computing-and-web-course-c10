@@ -303,6 +303,32 @@ public sealed class EnrollmentRequestRepository
         await deleteCmd.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    public async Task InsertLinkedOutboxRequestAsync(
+        Guid requestId,
+        string studentId,
+        string groupId,
+        Guid enrollmentId,
+        DateTimeOffset createdAt,
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        CancellationToken cancellationToken = default)
+    {
+        await using var cmd = new NpgsqlCommand(@"
+            INSERT INTO enrollment_requests (
+                id, student_id, group_id, status, created_at, enrollment_id, requested_enrollment_id, execution_channel
+            ) VALUES (
+                @id, @studentId, @groupId, 'queued', @createdAt, @enrollmentId, @requestedEnrollmentId, 'kafka_outbox'
+            );", conn, tx);
+        cmd.Parameters.AddWithValue("id", requestId);
+        cmd.Parameters.AddWithValue("studentId", studentId);
+        cmd.Parameters.AddWithValue("groupId", groupId);
+        cmd.Parameters.AddWithValue("createdAt", createdAt);
+        cmd.Parameters.AddWithValue("enrollmentId", enrollmentId);
+        cmd.Parameters.AddWithValue("requestedEnrollmentId", enrollmentId);
+
+        await cmd.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     public async Task<List<QueuedRequestItem>> GetQueuedRequestsAsync(
         int limit,
         CancellationToken cancellationToken = default)
@@ -312,6 +338,7 @@ public sealed class EnrollmentRequestRepository
             SELECT id, student_id, group_id, created_at, idempotency_key, request_payload_hash, enrollment_id, requested_enrollment_id
             FROM enrollment_requests
             WHERE status = 'queued'
+              AND execution_channel = 'dpc_queue'
             ORDER BY created_at ASC, id ASC
             LIMIT @limit;", conn);
         cmd.Parameters.AddWithValue("limit", limit);
@@ -465,7 +492,8 @@ public sealed class EnrollmentRequestRepository
                     (SELECT d.group_id FROM decanate_roster d WHERE d.request_id = r.id LIMIT 1)
                 ),
                 finished_at = COALESCE(finished_at, NOW())
-            WHERE status = 'processing';", conn);
+            WHERE status = 'processing'
+              AND execution_channel = 'dpc_queue';", conn);
         return await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 

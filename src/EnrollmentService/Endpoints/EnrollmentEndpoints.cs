@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Text.Json;
 using EnrollmentService.Http;
 using EnrollmentService.Metrics;
 using EnrollmentService.Queues;
@@ -388,7 +389,9 @@ public static class EnrollmentEndpoints
             return Results.Ok(result.Value);
         });
 
-        // Асинхронна реєстрація у відомості деканату через чергу РПО (Web С10, стор. 37: POST /v1/enrollments/{id}/registrations -> 202 Accepted)
+        // Асинхронна реєстрація у відомості деканату (Web ЛР4 О4.1–О4.3: POST /v1/enrollments/{id}/registrations -> 202 Accepted)
+        // За режимом REGISTRATION_EXECUTION_MODE='kafka_outbox' (основний) створює operation + outbox_events -> Kafka -> worker -> external-sim;
+        // за режимом 'dpc_queue' зберігає порівняльний контур через локальну чергу РПО (Ray / local).
         app.MapPost("/v1/enrollments/{id}/registrations", async (
             string id,
             HttpContext ctx,
@@ -397,6 +400,7 @@ public static class EnrollmentEndpoints
             MetricsCollector metrics,
             EnrollmentRequestRepository requestRepo,
             EnrollmentRepository enrollmentRepo,
+            RegistrationOperationService registrationOpService,
             IDbConnectionFactory connectionFactory,
             ServiceOptions opts) =>
         {
@@ -438,8 +442,79 @@ public static class EnrollmentEndpoints
                         "Довжина заголовка Idempotency-Key перевищує допустимий ліміт 128 символів.",
                         "invalid_idempotency_key");
                 }
+            }
 
-                // Перевірка ідемпотентності ДО резервування слота в черзі (пункт 1).
+            if (string.Equals(opts.RegistrationExecutionMode, "kafka_outbox", StringComparison.OrdinalIgnoreCase))
+            {
+                RequestIdentity.TryGetAuthenticatedUser(ctx, out var webUser);
+                string canonicalBody = string.Empty;
+                using (var reader = new StreamReader(ctx.Request.Body, leaveOpen: true))
+                {
+                    string rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
+                    if (!string.IsNullOrWhiteSpace(rawBody))
+                    {
+                        try
+                        {
+                            using var parsedBody = JsonDocument.Parse(rawBody);
+                            if (parsedBody.RootElement.ValueKind == JsonValueKind.Object)
+                            {
+                                // Порожній об'єкт {} еквівалентний порожньому тілу запиту для idempotency hash
+                                canonicalBody = parsedBody.RootElement.EnumerateObject().Any()
+                                    ? parsedBody.RootElement.GetRawText()
+                                    : string.Empty;
+                            }
+                            else
+                            {
+                                return ProblemDetailsMapper.CreateProblemResult(
+                                    ctx, opts,
+                                    StatusCodes.Status400BadRequest,
+                                    "Некоректне тіло запиту",
+                                    "Тіло запиту має бути JSON-об'єктом або порожнім.",
+                                    "invalid_request_body");
+                            }
+                        }
+                        catch (JsonException)
+                        {
+                            return ProblemDetailsMapper.CreateProblemResult(
+                                ctx, opts,
+                                StatusCodes.Status400BadRequest,
+                                "Некоректний JSON",
+                                "Не вдалося розібрати JSON у тілі запиту.",
+                                "invalid_json");
+                        }
+                    }
+                }
+
+                Guid? testOverrideOpId = null;
+                if (opts.AllowTestOverrides &&
+                    ctx.Request.Headers.TryGetValue("X-Test-Operation-Id", out var testOpHeader) &&
+                    Guid.TryParse(testOpHeader.ToString().Trim(), out var parsedTestOpId))
+                {
+                    testOverrideOpId = parsedTestOpId;
+                }
+
+                var opResult = await registrationOpService.StartRegistrationAsync(
+                    webUser!,
+                    enrollmentGuid,
+                    idempotencyKey,
+                    canonicalBody,
+                    ctx.RequestAborted,
+                    testOverrideOpId);
+                if (!opResult.IsSuccess)
+                {
+                    return opResult.ToProblemResult(ctx, opts);
+                }
+
+                var opDto = opResult.Value!;
+                string opLoc = $"/v1/operations/{opDto.Id}";
+                ctx.Response.Headers.Location = opLoc;
+                ctx.Response.Headers["Retry-After"] = opts.OperationRetryAfterSeconds.ToString();
+                return Results.Accepted(opLoc, opDto);
+            }
+
+            if (idempotencyKey != null)
+            {
+                // Перевірка ідемпотентності ДО резервування слота в черзі (порівняльний режим dpc_queue).
                 // Працює як до взяття заявки в обробку, так і після завершення (done).
                 await using var connCheck = await connectionFactory.OpenConnectionAsync(ctx.RequestAborted);
                 var existing = await requestRepo.GetByIdempotencyKeyAsync(idempotencyKey, connCheck, ctx.RequestAborted);

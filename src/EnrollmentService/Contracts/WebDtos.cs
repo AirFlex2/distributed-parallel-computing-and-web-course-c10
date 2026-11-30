@@ -150,3 +150,32 @@ public sealed record WebStudentDto(
     [property: JsonPropertyName("active_ects")] decimal ActiveEcts,
     [property: JsonPropertyName("max_ects")] decimal MaxEcts
 );
+
+// Web ЛР4 (О4.1–О4.3): DTO асинхронної операції реєстрації у відомості деканату
+public sealed record OperationResultDto(
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("enrollment_id")] string EnrollmentId,
+    [property: JsonPropertyName("enrollment_status")] string EnrollmentStatus,
+    [property: JsonPropertyName("group_id")] string GroupId,
+    [property: JsonPropertyName("discipline_id")] string DisciplineId,
+    [property: JsonPropertyName("effect_id")] string? EffectId,
+    [property: JsonPropertyName("reason")] string? Reason
+);
+
+public sealed record OperationResponseDto(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("operation_type")] string OperationType,
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("version")] int Version,
+    [property: JsonPropertyName("enrollment_id")] string EnrollmentId,
+    [property: JsonPropertyName("request_id")] string RequestId,
+    [property: JsonPropertyName("student_id")] string StudentId,
+    [property: JsonPropertyName("group_id")] string GroupId,
+    [property: JsonPropertyName("result")] OperationResultDto? Result,
+    [property: JsonPropertyName("reason")] string? Reason,
+    [property: JsonPropertyName("error")] string? Error,
+    [property: JsonPropertyName("created_at")] DateTimeOffset CreatedAt,
+    [property: JsonPropertyName("updated_at")] DateTimeOffset UpdatedAt,
+    [property: JsonPropertyName("started_at")] DateTimeOffset? StartedAt,
+    [property: JsonPropertyName("finished_at")] DateTimeOffset? FinishedAt
+);

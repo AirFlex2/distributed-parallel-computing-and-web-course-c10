@@ -14,19 +14,25 @@ public sealed class EnrollmentService : IWebEnrollmentConfirmationService
     private readonly DecanateRepository _decanateRepo;
     private readonly IDbConnectionFactory _connectionFactory;
     private readonly ServiceOptions _options;
+    private readonly OutboxRepository _outboxRepo;
+    private readonly OperationRepository _operationRepo;
 
     public EnrollmentService(
         GroupRepository groupRepo,
         EnrollmentRepository enrollmentRepo,
         DecanateRepository decanateRepo,
         IDbConnectionFactory connectionFactory,
-        ServiceOptions options)
+        ServiceOptions options,
+        OutboxRepository? outboxRepo = null,
+        OperationRepository? operationRepo = null)
     {
         _groupRepo = groupRepo;
         _enrollmentRepo = enrollmentRepo;
         _decanateRepo = decanateRepo;
         _connectionFactory = connectionFactory;
         _options = options;
+        _outboxRepo = outboxRepo ?? new OutboxRepository();
+        _operationRepo = operationRepo ?? new OperationRepository(connectionFactory);
     }
 
     public async Task<ServiceResult<WebEnrollmentResponseDto>> CreateEnrollmentAsync(
@@ -208,8 +214,8 @@ public sealed class EnrollmentService : IWebEnrollmentConfirmationService
             var expiresAtUtc = nowUtc.AddMinutes(15);
 
             // П. 2 (О2.1): Атомарне умовне зменшення available у межах транзакції PostgreSQL
-            bool decremented = await _groupRepo.DecrementAvailableAsync(groupId, conn, tx, cancellationToken);
-            if (!decremented)
+            int? remainingAvailable = await _groupRepo.DecrementAvailableReturningRemainingAsync(groupId, conn, tx, cancellationToken);
+            if (!remainingAvailable.HasValue)
             {
                 await tx.RollbackAsync(cancellationToken);
                 return ServiceResult<WebEnrollmentResponseDto>.Failure(
@@ -267,6 +273,50 @@ public sealed class EnrollmentService : IWebEnrollmentConfirmationService
                 savedResponseJson,
                 savedLocation,
                 idempotencyExpiresAt);
+
+            // Web О4.2: Атомарний запис доменних подій Outbox у тій самій транзакції PostgreSQL
+            await _outboxRepo.InsertEventAsync(
+                Guid.NewGuid(),
+                "enrollment.created",
+                "enrollment",
+                enrollmentId.ToString("D"),
+                1,
+                nowUtc,
+                new
+                {
+                    enrollment_id = enrollmentId.ToString("D"),
+                    student_id = studentId,
+                    group_id = groupId,
+                    discipline_id = disciplineId,
+                    ects = disciplineEcts,
+                    status = "held",
+                    expires_at = expiresAtUtc.UtcDateTime.ToString("O")
+                },
+                conn,
+                tx,
+                cancellationToken);
+
+            if (remainingAvailable.Value == 0)
+            {
+                await _outboxRepo.InsertEventAsync(
+                    Guid.NewGuid(),
+                    "group.full",
+                    "group",
+                    groupId,
+                    1,
+                    nowUtc,
+                    new
+                    {
+                        group_id = groupId,
+                        discipline_id = disciplineId,
+                        seats = group.Seats,
+                        available = 0,
+                        triggered_by_enrollment_id = enrollmentId.ToString("D")
+                    },
+                    conn,
+                    tx,
+                    cancellationToken);
+            }
 
             await tx.CommitAsync(cancellationToken);
 
@@ -551,6 +601,16 @@ public sealed class EnrollmentService : IWebEnrollmentConfirmationService
                 return ServiceResult<WebEnrollmentResponseDto>.Ok(enrollment);
             }
 
+            if (await _operationRepo.HasActiveOperationForEnrollmentAsync(enrollmentId, conn, tx, cancellationToken))
+            {
+                await tx.RollbackAsync(cancellationToken);
+                return ServiceResult<WebEnrollmentResponseDto>.Failure(
+                    StatusCodes.Status409Conflict,
+                    "registration_in_progress",
+                    "Скасування заблоковане на час зовнішньої реєстрації",
+                    "Для цього запису вже виконується асинхронна реєстрація у відомості деканату; скасування заборонено до завершення операції.");
+            }
+
             if (enrollment.Status == "expired" || enrollment.ExpiresAt < nowUtc)
             {
                 if (enrollment.Status != "expired")
@@ -770,6 +830,16 @@ public sealed class EnrollmentService : IWebEnrollmentConfirmationService
                         "Зміна групи неможлива",
                         "Запис уже внесено до відомості деканату (decanate_roster) і переведено у стан 'confirmed'; зміна групи заборонена.");
                 }
+
+                if (await _operationRepo.HasActiveOperationForEnrollmentAsync(enrollmentId, conn, tx, cancellationToken))
+                {
+                    await tx.RollbackAsync(cancellationToken);
+                    return ServiceResult<WebEnrollmentResponseDto>.Failure(
+                        StatusCodes.Status409Conflict,
+                        "registration_in_progress",
+                        "Зміна групи заблокована на час зовнішньої реєстрації",
+                        "Для цього запису вже виконується асинхронна реєстрація у відомості деканату; зміна групи заборонена до завершення операції.");
+                }
             }
 
             DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
@@ -899,8 +969,8 @@ public sealed class EnrollmentService : IWebEnrollmentConfirmationService
                 }
             }
 
-            bool decremented = await _groupRepo.DecrementAvailableAsync(newGroupId, conn, tx, cancellationToken);
-            if (!decremented)
+            int? remainingNewGroup = await _groupRepo.DecrementAvailableReturningRemainingAsync(newGroupId, conn, tx, cancellationToken);
+            if (!remainingNewGroup.HasValue)
             {
                 await tx.RollbackAsync(cancellationToken);
                 return ServiceResult<WebEnrollmentResponseDto>.Failure(
@@ -925,6 +995,28 @@ public sealed class EnrollmentService : IWebEnrollmentConfirmationService
                 conn,
                 tx,
                 cancellationToken);
+
+            if (remainingNewGroup.Value == 0)
+            {
+                await _outboxRepo.InsertEventAsync(
+                    Guid.NewGuid(),
+                    "group.full",
+                    "group",
+                    newGroupId,
+                    1,
+                    nowUtc,
+                    new
+                    {
+                        group_id = newGroupId,
+                        discipline_id = newGroup.DisciplineId,
+                        seats = newGroup.Seats,
+                        available = 0,
+                        triggered_by_enrollment_id = enrollmentId.ToString("D")
+                    },
+                    conn,
+                    tx,
+                    cancellationToken);
+            }
 
             await tx.CommitAsync(cancellationToken);
 

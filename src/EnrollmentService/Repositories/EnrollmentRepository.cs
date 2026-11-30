@@ -265,6 +265,7 @@ public sealed class EnrollmentRepository
                 WHERE status = 'held'
                   AND expires_at < NOW()
                   AND NOT EXISTS (SELECT 1 FROM decanate_roster dr WHERE dr.enrollment_id = enrollment.id)
+                  AND NOT EXISTS (SELECT 1 FROM operations op WHERE op.enrollment_id = enrollment.id AND op.status IN ('pending', 'running'))
                 LIMIT 50;", conn);
 
             await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
@@ -305,7 +306,8 @@ public sealed class EnrollmentRepository
                 bool isEligible = false;
                 await using (var lockEnrollCmd = new NpgsqlCommand(@"
                     SELECT e.status, e.expires_at, d.ects,
-                           EXISTS(SELECT 1 FROM decanate_roster dr WHERE dr.enrollment_id = e.id)
+                           EXISTS(SELECT 1 FROM decanate_roster dr WHERE dr.enrollment_id = e.id),
+                           EXISTS(SELECT 1 FROM operations op WHERE op.enrollment_id = e.id AND op.status IN ('pending', 'running'))
                     FROM enrollment e
                     JOIN discipline d ON d.id = e.discipline_id
                     WHERE e.id = @id
@@ -319,7 +321,8 @@ public sealed class EnrollmentRepository
                         var exp = reader.GetFieldValue<DateTimeOffset>(1);
                         ects = reader.GetDecimal(2);
                         bool inRoster = reader.GetBoolean(3);
-                        if (status == "held" && exp < DateTimeOffset.UtcNow && !inRoster)
+                        bool hasActiveOp = reader.GetBoolean(4);
+                        if (status == "held" && exp < DateTimeOffset.UtcNow && !inRoster && !hasActiveOp)
                         {
                             isEligible = true;
                         }

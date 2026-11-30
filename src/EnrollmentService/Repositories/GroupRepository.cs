@@ -227,14 +227,24 @@ public sealed class GroupRepository
         NpgsqlTransaction? tx = null,
         CancellationToken cancellationToken = default)
     {
+        return (await DecrementAvailableReturningRemainingAsync(groupId, conn, tx, cancellationToken)).HasValue;
+    }
+
+    public async Task<int?> DecrementAvailableReturningRemainingAsync(
+        string groupId,
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx = null,
+        CancellationToken cancellationToken = default)
+    {
         await using var cmd = new NpgsqlCommand(@"
             UPDATE discipline_group
             SET available = available - 1
-            WHERE id = @groupId AND available > 0;", conn, tx);
+            WHERE id = @groupId AND available > 0
+            RETURNING available;", conn, tx);
         cmd.Parameters.AddWithValue("groupId", groupId);
 
-        int affected = await cmd.ExecuteNonQueryAsync(cancellationToken);
-        return affected > 0;
+        var result = await cmd.ExecuteScalarAsync(cancellationToken);
+        return result is int remaining ? remaining : null;
     }
 
     public async Task SetAvailableUnsafeAsync(

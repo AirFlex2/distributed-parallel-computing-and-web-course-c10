@@ -15,6 +15,8 @@ web:
     - О2.4   # Повторні спроби в клієнті (exponential backoff + jitter + Retry-After)
     - О3.3   # Захист браузерних запитів (явний CORS Allow-Origin без * та префлайт OPTIONS)
     - О3.4   # Сценарії входу, доступу та виходу в клієнті (POST /v1/auth/login, /v1/me, /v1/auth/logout)
+    - О4.4   # Повторне доставлення, ідемпотентність, відмова після зовнішнього кроку та 503 без втрати чи дублікатів
+    - О4.5   # UI для асинхронних операцій: 202, опитування з урахуванням Retry-After, фінальний стан і помилки
   instances:
     app-a: "http://localhost:8001"
     app-b: "http://localhost:8002"
@@ -23,6 +25,9 @@ web:
     app-a: app-a
     app-b: app-b
     postgres: postgres
+    publisher: publisher
+    worker: worker
+  simulator_down: "/admin/unavailable?seconds={seconds}"
   log_fields:
     time: time
     instance: instance
@@ -41,11 +46,20 @@ dpc:
     - Д1.4   # Graceful Shutdown (SIGTERM) із вивантаженням повної черги
     - О2.2   # Дослідження точності чисельного інтегрування (n та 2n)
     - О3.2   # Обмеження кількості незавершених задач (IN_FLIGHT_LIMIT)
+    - О4.1   # Генератор Parquet-даних, контрольний і основний набір даних із перекосом (skew)
+    - О4.4   # Розширений аналіз перекосу ключів (salting) та порівняння із базовим Spark-планом
+    - О4.5   # Відмовостійкість Spark під навантаженням: зупинка worker-1 і повторне обчислення без втрати результату
   services:
     api: app-a
     postgres: postgres
     ray-head: ray-head
     ray-worker: ray-worker
+    spark-worker-1: spark-worker-1
+  reports:
+    wait_field: job.state
+    field: rows
+    keys: [level, entity_id]
+    tolerance: 1.0e-6
   load_s: 10
   resource:
     path: /v1/group-seats/DISC-DPC-01
@@ -83,16 +97,16 @@ scenario:
     path: "/v1/enrollments/{enrollment}/registrations"
     idempotent: true
     status: 202
-    save: request
-  - name: dpc-result
-    part: dpc
+    save: operation
+  - name: web-operation-result
+    part: web
+    user: student-1
     method: GET
-    path: "/v1/enrollment-requests/{request}"
+    path: "/v1/operations/{operation}"
     status: 200
     expect:
-      id: "{request}"
-      status: done
-      recorded_in_roster: true
+      id: "{operation}"
+      status: succeeded
     wait: 60
   - name: web-result
     part: web

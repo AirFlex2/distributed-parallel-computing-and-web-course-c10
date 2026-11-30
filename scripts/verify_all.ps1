@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Комплексний сценарій автоматизованого тестування та перевірки ЛР1–ЛР3 (Web + РПО)
+    Комплексний сценарій автоматизованого тестування та перевірки ЛР1–ЛР4 (Web + РПО)
     Тема С10: «Запис на вибіркові дисципліни»
     Студент: Зінківський Тимур Євгенійович, група ІТІНФ-23-2
 .DESCRIPTION
@@ -20,6 +20,8 @@
     12. Курс «РПО» ЛР2 (О2.1–О2.4): чисельне інтегрування, аналітичний еталон, режими пам'яті (local, lock, none).
     13. Курс «Web» ЛР3 (О3.1–О3.4): непрозорі серверні токени, вхід/вихід app-a/app-b, ізоляція об'єктів/404, PATCH/If-Match, staff RBAC, CORS.
     14. Курс «РПО» ЛР3 (О3.1–О3.4): розподілене виконання у Ray (ray-head + ray-worker), IN_FLIGHT_LIMIT, dpc_applied_effects, відмова after_effect_before_ack.
+    15. Курс «Web» ЛР4 (О4.1–О4.5): асинхронні операції 202 + Location + Retry-After, Transactional Outbox + Kafka, external-sim, збої/503, UI-сценарій.
+    16. Курс «РПО» ЛР4 (О4.1–О4.5): генератор Parquet (control/main зі skew), Spark SQL (baseline vs salting), еталонний збіг і відмова spark-worker-1.
 #>
 
 param(
@@ -1167,23 +1169,30 @@ try {
         Write-Fail "Очікувався 409 roster_registration_required при /confirm без відомості, отримано: HTTP=$([int]$unrosteredConfirmRes.StatusCode), error_code=$($unrosteredConfirmJson.error_code), status=$($heldAfterDeniedConfirm.status), v=$($heldAfterDeniedConfirm.version)"
     }
 
-    $regHeldRes = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$heldId/registrations" -Method Post -Headers $webHeadersStudent1
-    $regHeldReqId = [string]$regHeldRes.id
-    for ($hw = 0; $hw -lt 40; $hw++) {
-        Start-Sleep -Milliseconds 150
-        $regHeldStatus = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollment-requests/$regHeldReqId" -Method Get -Headers $Headers
-        if ($regHeldStatus.status -in @("done", "rejected", "failed")) { break }
+    $regHeldStatus = $null
+    for ($regTry = 0; $regTry -lt 5; $regTry++) {
+        $regHeadersRetry = @{}
+        foreach ($hk in $webHeadersStudent1.Keys) { $regHeadersRetry[$hk] = $webHeadersStudent1[$hk] }
+        $regHeadersRetry["Idempotency-Key"] = "verify-o11-confirm-$([guid]::NewGuid().ToString('N'))"
+        $regHeldRes = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$heldId/registrations" -Method Post -Headers $regHeadersRetry
+        $regHeldOpId = [string]$regHeldRes.id
+        for ($hw = 0; $hw -lt 80; $hw++) {
+            Start-Sleep -Milliseconds 250
+            $regHeldStatus = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$regHeldOpId" -Method Get -Headers $webHeadersStudent1
+            if ($regHeldStatus.status -in @("succeeded", "failed")) { break }
+        }
+        if ($regHeldStatus.status -eq "succeeded") { break }
     }
     $confirmedResp = $null
     for ($cw = 0; $cw -lt 20; $cw++) {
         $confirmedResp = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$heldId" -Method Get -Headers $webHeadersStudent1
         if ($confirmedResp.status -eq "confirmed") { break }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 150
     }
     if ($null -ne $confirmedResp -and $confirmedResp.status -eq "confirmed") {
-        Write-Pass "Web О1.1: Підтверджено попередній запис через /registrations -> done -> confirmed"
+        Write-Pass "Web О1.1: Підтверджено попередній запис через /registrations -> operation succeeded -> confirmed"
     } else {
-        Write-Fail "Очікувався статус confirmed після /registrations, отримано: $($confirmedResp.status)"
+        Write-Fail "Очікувався статус confirmed після /registrations, отримано: $($confirmedResp.status) (opStatus=$($regHeldStatus.status))"
     }
 
     $reConfirmedResp = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$heldId/confirm" -Method Post -Headers $webHeadersStudent1
@@ -1383,16 +1392,19 @@ try {
     $o22Key = "idem-verify-o22-" + [guid]::NewGuid().ToString("N")
     $tokO22S1 = Get-WebToken "student-1"
     $o22First = Invoke-RestMethod -Uri "http://localhost:8001/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $tokO22S1"; "Idempotency-Key" = $o22Key } -Body '{  "group_id" : "DISC-WEB-01"  }'
-    $o22Reg = Invoke-RestMethod -Uri "http://localhost:8001/v1/enrollments/$($o22First.id)/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $tokO22S1" }
-    for ($rw = 0; $rw -lt 40; $rw++) {
-        Start-Sleep -Milliseconds 150
-        $o22ReqSt = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollment-requests/$($o22Reg.id)" -Method Get -Headers $Headers
-        if ($o22ReqSt.status -in @("done", "rejected", "failed")) { break }
+    $o22Reg = Invoke-RestMethod -Uri "http://localhost:8001/v1/enrollments/$($o22First.id)/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $tokO22S1"; "Idempotency-Key" = "verify-o22-reg-$([guid]::NewGuid().ToString('N'))" }
+    $o22OpSt = $null
+    for ($rw = 0; $rw -lt 80; $rw++) {
+        Start-Sleep -Milliseconds 250
+        $o22OpSt = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$($o22Reg.id)" -Method Get -Headers @{ "Authorization" = "Bearer $tokO22S1" }
+        if ($o22OpSt.status -in @("succeeded", "failed")) { break }
     }
-    for ($cw = 0; $cw -lt 20; $cw++) {
-        $o22State = Invoke-RestMethod -Uri "http://localhost:8001/v1/enrollments/$($o22First.id)" -Method Get -Headers @{ "Authorization" = "Bearer $tokO22S1" }
-        if ($o22State.status -eq "confirmed") { break }
-        Start-Sleep -Milliseconds 100
+    if ($o22OpSt.status -eq "succeeded") {
+        for ($cw = 0; $cw -lt 20; $cw++) {
+            $o22State = Invoke-RestMethod -Uri "http://localhost:8001/v1/enrollments/$($o22First.id)" -Method Get -Headers @{ "Authorization" = "Bearer $tokO22S1" }
+            if ($o22State.status -eq "confirmed") { break }
+            Start-Sleep -Milliseconds 150
+        }
     }
     $o22ReplayOnB = Invoke-RestMethod -Uri "http://localhost:8002/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $tokO22S1"; "Idempotency-Key" = $o22Key } -Body '{"group_id":"DISC-WEB-01"}'
 
@@ -1846,11 +1858,395 @@ console.log(JSON.stringify({
         Write-Fail "Помилка РПО О3.4: done=$rayFaultDone, faultLog=$hasRayFaultHit, flagDeleted=$rayFlagDeleted, effFault='$effFaultInfo', invariant=$($dpcGroupSeatsAfterFault.invariant_holds)"
     }
 
+    # --------------------------------------------------------------------------
+    # 15. Пункти ЛР4 курсу Web (О4.1–О4.5): Outbox -> Kafka -> external-sim -> сповіщення + UI
+    # --------------------------------------------------------------------------
+    Write-Header "15. Курс «Web» ЛР4: Асинхронні операції, Outbox/Kafka, external-sim та збої (О4.1–О4.5)"
+
+    # Повертаємо FAULTS=off на app-a/app-b після кроку 14 перед запуском Web ЛР4
+    $env:FAULTS = "off"
+    $env:ALLOW_TEST_OVERRIDES = "true"
+    & $DockerExe compose up -d --force-recreate app-a app-b | Out-Null
+    & $DockerExe compose restart nginx | Out-Null
+    Remove-Item Env:FAULTS -ErrorAction SilentlyContinue
+    Remove-Item Env:ALLOW_TEST_OVERRIDES -ErrorAction SilentlyContinue
+    for ($w = 0; $w -lt 40; $w++) {
+        Start-Sleep -Milliseconds 300
+        try {
+            $ha15 = Invoke-RestMethod -Uri "$BaseUrl/health" -Method Get -TimeoutSec 2
+            if ($ha15.status -eq "ok") { break }
+        } catch {}
+    }
+
+    $null = Invoke-RestMethod -Uri "$BaseUrl/v1/admin/reset?unsafeMode=false" -Method Post -Headers $Headers
+    $null = Invoke-RestMethod -Uri "http://127.0.0.1:8090/admin/reset" -Method Post
+    $script:WebTokenCache.Clear()
+
+    # 15.1 Web О4.1–О4.3: outbox_events, 202 + Location + Retry-After, ідемпотентність між app-a/app-b, 404 чужому користувачу, external-sim та notifications
+    $w4TokS2 = Get-WebToken "student-2"
+    $w4SuccessStudent = $null
+    $w4Tok = $null
+    $w4EnrId = $null
+    $w4OpId = $null
+    $w4OpFinal = $null
+
+    foreach ($candSt in @("student-web-o21-490", "student-web-o21-491", "student-web-o21-492", "student-web-o21-493", "student-web-o21-494")) {
+        $candTok = Get-WebToken $candSt
+        $candEnr = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $candTok"; "Idempotency-Key" = "lr4-enr-$candSt-$([guid]::NewGuid().ToString('N'))" } -Body '{"group_id":"DISC-WEB-01"}'
+        $candEnrId = [string]$candEnr.id
+
+        # Перевіряємо outbox-подію enrollment.created та публікацію в Kafka
+        $outboxPublished = $false
+        for ($ow = 0; $ow -lt 25; $ow++) {
+            Start-Sleep -Milliseconds 200
+            $obCnt = ((& $DockerExe compose exec -e PGPASSWORD=dpc_password -T postgres psql -U dpc_user -d dpc_c10 -t -A -c "SELECT COUNT(*) FROM outbox_events WHERE event_type = 'enrollment.created' AND entity_id = '$candEnrId' AND published_at IS NOT NULL;") | Out-String).Trim()
+            if ([int]$obCnt -ge 1) {
+                $outboxPublished = $true
+                break
+            }
+        }
+        if (-not $outboxPublished) {
+            Write-Fail "Помилка Web О4.1: outbox_events.published_at не заповнився для enrollment.created ($candEnrId)."
+            break
+        }
+
+        $regKey15 = "lr4-reg-$candSt-$([guid]::NewGuid().ToString('N'))"
+        $regRes15 = Invoke-WebRequest -Uri "http://localhost:8001/v1/enrollments/$candEnrId/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $candTok"; "Idempotency-Key" = $regKey15 } -SkipHttpErrorCheck
+        $regBody15 = (Get-ResponseText $regRes15) | ConvertFrom-Json
+        $regLoc15 = [string]($regRes15.Headers["Location"] | Select-Object -First 1)
+        $regRetryAfter15 = [string]($regRes15.Headers["Retry-After"] | Select-Object -First 1)
+        $candOpId = [string]$regBody15.id
+
+        # Повтор із тим самим Idempotency-Key через app-b має повернути ту саму операцію
+        $regRepeat15 = Invoke-RestMethod -Uri "http://localhost:8002/v1/enrollments/$candEnrId/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $candTok"; "Idempotency-Key" = $regKey15 }
+        $foreignOp15 = Invoke-WebRequest -Uri "$BaseUrl/v1/operations/$candOpId" -Method Get -Headers @{ "Authorization" = "Bearer $w4TokS2" } -SkipHttpErrorCheck
+
+        if ([int]$regRes15.StatusCode -ne 202 -or $regLoc15 -ne "/v1/operations/$candOpId" -or [int]$regRetryAfter15 -lt 1 -or [string]$regRepeat15.id -ne $candOpId -or [int]$foreignOp15.StatusCode -ne 404) {
+            Write-Fail "Помилка Web О4.2: status=$([int]$regRes15.StatusCode), Location=$regLoc15, RetryAfter=$regRetryAfter15, repeatId=$($regRepeat15.id), foreign=$([int]$foreignOp15.StatusCode)"
+            break
+        }
+
+        $candFinal = $null
+        for ($ow = 0; $ow -lt 80; $ow++) {
+            Start-Sleep -Milliseconds 250
+            $candFinal = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$candOpId" -Method Get -Headers @{ "Authorization" = "Bearer $candTok" }
+            if ($candFinal.status -in @("succeeded", "failed")) { break }
+        }
+        if ($null -ne $candFinal -and $candFinal.status -eq "succeeded") {
+            $w4SuccessStudent = $candSt
+            $w4Tok = $candTok
+            $w4EnrId = $candEnrId
+            $w4OpId = $candOpId
+            $w4OpFinal = $candFinal
+            break
+        }
+    }
+
+    if ($null -ne $w4OpFinal) {
+        $enrFinal15 = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$w4EnrId" -Method Get -Headers @{ "Authorization" = "Bearer $w4Tok" }
+        $dbCounts15 = ((& $DockerExe compose exec -e PGPASSWORD=dpc_password -T postgres psql -U dpc_user -d dpc_c10 -t -A -c "SELECT (SELECT COUNT(*) FROM decanate_roster WHERE enrollment_id = '$w4EnrId')::text || '|' || (SELECT COUNT(*) FROM notifications WHERE student_id = '$w4SuccessStudent' AND kind = 'registration.succeeded')::text || '|' || (SELECT COUNT(*) FROM processed_messages)::text;") | Out-String).Trim()
+        $effects15 = Invoke-RestMethod -Uri "http://127.0.0.1:8090/effects?key=$w4OpId" -Method Get
+        $effectCount15 = ($effects15.effects.$w4OpId | Measure-Object).Count
+
+        if ($enrFinal15.status -eq "confirmed" -and $dbCounts15 -match '^1\|1\|([1-9]\d*)$' -and $effectCount15 -eq 1) {
+            Write-Pass "Web О4.1–О4.3: Outbox->Kafka->external-sim->confirmed (student=$w4SuccessStudent, op=$w4OpId, Location=/v1/operations/$w4OpId, Retry-After>=1, foreign=404, effects=1, db='$dbCounts15')."
+        } else {
+            Write-Fail "Помилка Web О4.3: enrStatus=$($enrFinal15.status), dbCounts='$dbCounts15', effects=$effectCount15"
+        }
+    } else {
+        Write-Fail "Не вдалося отримати succeeded для Web О4.1–О4.3 після 5 спроб."
+    }
+
+    # 15.2 Web О4.4: 503 від external-sim + контрольовані збої publisher_before_send та after_external_before_commit
+    $null = Invoke-RestMethod -Uri "http://127.0.0.1:8090/admin/unavailable?seconds=3" -Method Post
+    $tok503 = Get-WebToken "student-web-o21-485"
+    $enr503 = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $tok503"; "Idempotency-Key" = "lr4-503-e-$([guid]::NewGuid().ToString('N'))" } -Body '{"group_id":"DISC-WEB-01"}'
+    $op503 = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$($enr503.id)/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $tok503"; "Idempotency-Key" = "lr4-503-r-$([guid]::NewGuid().ToString('N'))" }
+    $op503Final = $null
+    for ($w = 0; $w -lt 80; $w++) {
+        Start-Sleep -Milliseconds 300
+        $op503Final = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$($op503.id)" -Method Get -Headers @{ "Authorization" = "Bearer $tok503" }
+        if ($op503Final.status -in @("succeeded", "failed")) { break }
+    }
+    $eff503 = Invoke-RestMethod -Uri "http://127.0.0.1:8090/effects?key=$($op503.id)" -Method Get
+    $eff503Cnt = ($eff503.effects.$($op503.id) | Measure-Object).Count
+
+    $env:FAULTS = "on"
+    $env:ALLOW_TEST_OVERRIDES = "true"
+    & $DockerExe compose up -d --force-recreate publisher worker | Out-Null
+    Remove-Item Env:FAULTS -ErrorAction SilentlyContinue
+    Remove-Item Env:ALLOW_TEST_OVERRIDES -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 3
+
+    # Збій 1: publisher_before_send
+    $pubFlag = Join-Path $RepoRoot "faults/publisher_before_send"
+    Set-Content -Path $pubFlag -Value "1" -Encoding UTF8
+    $pubSinceUtc = (Get-Date).ToUniversalTime().AddSeconds(-2).ToString("yyyy-MM-ddTHH:mm:ssZ")
+    $tokPub = Get-WebToken "student-web-o21-486"
+    $enrPub = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $tokPub"; "Idempotency-Key" = "lr4-pub-e-$([guid]::NewGuid().ToString('N'))" } -Body '{"group_id":"DISC-WEB-01"}'
+    $opPub = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$($enrPub.id)/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $tokPub"; "Idempotency-Key" = "lr4-pub-r-$([guid]::NewGuid().ToString('N'))" }
+    $opPubFinal = $null
+    for ($w = 0; $w -lt 80; $w++) {
+        Start-Sleep -Milliseconds 300
+        $opPubFinal = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$($opPub.id)" -Method Get -Headers @{ "Authorization" = "Bearer $tokPub" }
+        if ($opPubFinal.status -in @("succeeded", "failed")) { break }
+    }
+    $pubLogs = (& $DockerExe compose logs --since $pubSinceUtc publisher 2>&1) -join "`n"
+    $pubFaultOk = ($pubLogs -match 'publisher_before_send') -and (-not (Test-Path $pubFlag))
+
+    # Збій 2: after_external_before_commit
+    $extFlag = Join-Path $RepoRoot "faults/after_external_before_commit"
+    Set-Content -Path $extFlag -Value "1" -Encoding UTF8
+    $extSinceUtc = (Get-Date).ToUniversalTime().AddSeconds(-2).ToString("yyyy-MM-ddTHH:mm:ssZ")
+    $tokExt = Get-WebToken "student-web-o21-487"
+    $enrExt = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $tokExt"; "Idempotency-Key" = "lr4-ext-e-$([guid]::NewGuid().ToString('N'))" } -Body '{"group_id":"DISC-WEB-01"}'
+    $opExt = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$($enrExt.id)/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $tokExt"; "Idempotency-Key" = "lr4-ext-r-$([guid]::NewGuid().ToString('N'))" }
+    $opExtFinal = $null
+    for ($w = 0; $w -lt 100; $w++) {
+        Start-Sleep -Milliseconds 300
+        $opExtFinal = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$($opExt.id)" -Method Get -Headers @{ "Authorization" = "Bearer $tokExt" }
+        if ($opExtFinal.status -in @("succeeded", "failed")) { break }
+    }
+    $extLogs = (& $DockerExe compose logs --since $extSinceUtc worker 2>&1) -join "`n"
+    $extFaultOk = ($extLogs -match 'after_external_before_commit') -and (-not (Test-Path $extFlag))
+    $effExt = Invoke-RestMethod -Uri "http://127.0.0.1:8090/effects?key=$($opExt.id)" -Method Get
+    $effExtCnt = ($effExt.effects.$($opExt.id) | Measure-Object).Count
+
+    # Відновлюємо FAULTS=off на publisher і worker
+    $env:FAULTS = "off"
+    $env:ALLOW_TEST_OVERRIDES = "true"
+    & $DockerExe compose up -d --force-recreate publisher worker | Out-Null
+    Remove-Item Env:FAULTS -ErrorAction SilentlyContinue
+    Remove-Item Env:ALLOW_TEST_OVERRIDES -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+
+    if ($null -ne $op503Final -and $op503Final.status -in @("succeeded", "failed") -and $eff503Cnt -le 1 -and
+        $pubFaultOk -and $null -ne $opPubFinal -and $opPubFinal.status -in @("succeeded", "failed") -and
+        $extFaultOk -and $null -ne $opExtFinal -and $opExtFinal.status -in @("succeeded", "failed") -and $effExtCnt -le 1) {
+        Write-Pass "Web О4.4: Тимчасова 503 ($($op503Final.status), effects=$eff503Cnt), збій publisher_before_send ($($opPubFinal.status)) та збій after_external_before_commit ($($opExtFinal.status), effects=$effExtCnt) відновлені без дублювання."
+    } else {
+        Write-Fail "Помилка Web О4.4: 503=$($op503Final.status)/eff=$eff503Cnt, pub=$pubFaultOk/$($opPubFinal.status), ext=$extFaultOk/$($opExtFinal.status)/eff=$effExtCnt"
+    }
+
+    # 15.3 Web О4.5: Автоматизований запуск runWebLab4Scenario() у JS + перевірка CORS
+    $clientRunning15 = Ensure-ClientServerRunning
+    if ($clientRunning15) {
+        $studentPass15 = if (![string]::IsNullOrWhiteSpace($env:DEMO_STUDENT_PASSWORD)) { $env:DEMO_STUDENT_PASSWORD } else { "StudentPass2026!" }
+        $nodeRunner15 = @'
+import vm from 'node:vm';
+const clientBase = process.env.C10_CLIENT_BASE;
+const apiBase = process.env.C10_API_BASE;
+const svcToken = process.env.C10_SVC_TOKEN;
+const studentPwd = process.env.C10_STUDENT_PWD;
+
+const apiRes = await fetch(`${clientBase}/api.js`);
+if (!apiRes.ok) throw new Error(`HTTP ${apiRes.status} loading api.js`);
+const code = await apiRes.text();
+
+const elements = new Map();
+function makeEl(id = '') {
+  const children = [];
+  return {
+    id, value: '', textContent: '', innerHTML: '', className: '', title: '', disabled: false,
+    dataset: {}, style: {},
+    appendChild(c) { children.push(c); return c; },
+    hasChildNodes() { return children.length > 0; },
+    addEventListener() {},
+    querySelectorAll() { return []; },
+  };
+}
+function getEl(id) {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+}
+getEl('apiUrl').value = apiBase;
+getEl('authToken').value = svcToken;
+getEl('webCursorLimit').value = '2';
+getEl('webLoginInput').value = 'student-1';
+getEl('webPasswordInput').value = studentPwd;
+getEl('webGroupIdSelect').value = 'DISC-WEB-01';
+getEl('webPatchTargetGroupSelect').value = 'DISC-DB-01';
+
+const makeStorage = () => {
+  const m = new Map();
+  return {
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => m.set(k, String(v)),
+    removeItem: (k) => m.delete(k),
+  };
+};
+const corsIssues = [];
+let corsChecked = 0;
+async function browserFetch(url, opts = {}) {
+  const mergedHeaders = { Origin: clientBase, ...(opts.headers || {}) };
+  const res = await fetch(url, { ...opts, headers: mergedHeaders });
+  if (String(url).startsWith(apiBase)) {
+    corsChecked++;
+    const acao = res.headers.get('access-control-allow-origin');
+    if (acao !== clientBase) corsIssues.push(`${url} [${res.status}] -> acao=${acao}`);
+  }
+  return res;
+}
+const context = {
+  document: {
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    createElement: () => makeEl(),
+    createTextNode: (t) => ({ textContent: String(t) }),
+  },
+  window: { addEventListener() {} },
+  sessionStorage: makeStorage(),
+  localStorage: makeStorage(),
+  fetch: browserFetch,
+  URL, AbortController, setTimeout, clearTimeout,
+  setInterval: () => 0, clearInterval: () => {},
+  console, crypto: globalThis.crypto, performance: globalThis.performance,
+};
+vm.createContext(context);
+vm.runInContext(code, context, { filename: 'http://localhost:3000/api.js' });
+await context.runWebLab4Scenario();
+console.log(JSON.stringify({
+  corsChecked,
+  corsIssues,
+  badgeText: getEl('webAsyncOpBadge').textContent,
+  logText: getEl('webMainOpResult').textContent,
+}));
+'@
+        $env:C10_CLIENT_BASE = "http://localhost:3000"
+        $env:C10_API_BASE = $BaseUrl
+        $env:C10_SVC_TOKEN = $Token
+        $env:C10_STUDENT_PWD = $studentPass15
+        try {
+            $nodeOut15 = ($nodeRunner15 | node --input-type=module - 2>&1) -join "`n"
+            $nodeExit15 = $LASTEXITCODE
+        } finally {
+            Remove-Item Env:C10_CLIENT_BASE, Env:C10_API_BASE, Env:C10_SVC_TOKEN, Env:C10_STUDENT_PWD -ErrorAction SilentlyContinue
+        }
+
+        if ($nodeExit15 -eq 0) {
+            $nodeJson15 = $nodeOut15 | ConvertFrom-Json
+            if ($nodeJson15.corsIssues.Count -eq 0 -and $nodeJson15.logText -match 'Сценарій Web ЛР4 УСПІШНО ЗАВЕРШЕНО \(7/7 перевірок' -and ($nodeJson15.badgeText -match 'succeeded|failed')) {
+                Write-Pass "Web О4.5: Сценарій клієнта runWebLab4Scenario() виконано (7/7 перевірок, badge='$($nodeJson15.badgeText)', CORS-перевірок=$($nodeJson15.corsChecked), 0 помилок)."
+            } else {
+                Write-Fail "Помилка Web О4.5 у runWebLab4Scenario(): corsIssues=$($nodeJson15.corsIssues.Count), badge='$($nodeJson15.badgeText)', log='$($nodeJson15.logText)'"
+            }
+        } else {
+            Write-Fail "Помилка виконання Node-раннера Web О4.5: $nodeOut15"
+        }
+    }
+
+    # --------------------------------------------------------------------------
+    # 16. Пункти ЛР4 курсу РПО (О4.1–О4.5): Parquet skew, Spark SQL (baseline vs salting) та відмова worker-1
+    # --------------------------------------------------------------------------
+    Write-Header "16. Курс «РПО» ЛР4: Parquet, Spark SQL (baseline vs salting), еталон і відмова worker-1 (О4.1–О4.5)"
+
+    $dpcBaseUrl = "http://localhost:8000"
+    $hasControlManifest = $(& $DockerExe compose exec -T spark-runner test -f /data/datasets/control/manifest.json 2>&1 | Out-Null; $LASTEXITCODE -eq 0)
+    $hasMainManifest = $(& $DockerExe compose exec -T spark-runner test -f /data/datasets/main/manifest.json 2>&1 | Out-Null; $LASTEXITCODE -eq 0)
+    if (-not $hasControlManifest) {
+        $null = & $DockerExe compose exec -T spark-runner python /app/tools/generate_parquet.py --preset control --out /data/datasets/control
+    }
+    if (-not $hasMainManifest) {
+        $null = & $DockerExe compose exec -T spark-runner python /app/tools/generate_parquet.py --preset main --rows 2000000 --hot-share 0.4 --seed 42 --parts 16 --out /data/datasets/main
+    }
+    $ctrlManifest = ((& $DockerExe compose exec -T spark-runner cat /data/datasets/control/manifest.json) | Out-String) | ConvertFrom-Json
+    $mainManifest = ((& $DockerExe compose exec -T spark-runner cat /data/datasets/main/manifest.json) | Out-String) | ConvertFrom-Json
+    if ([int]$ctrlManifest.rows -eq 20 -and [int]$mainManifest.rows -eq 2000000 -and [double]$mainManifest.measured_hot_share -eq 0.4) {
+        Write-Pass "РПО О4.1: Набори Parquet готові (control=$($ctrlManifest.rows) рядків, main=$($mainManifest.rows) рядків, measured_hot_share=$($mainManifest.measured_hot_share))."
+    } else {
+        Write-Fail "Помилка РПО О4.1: control=$($ctrlManifest.rows), main=$($mainManifest.rows), measured_hot_share=$($mainManifest.measured_hot_share)"
+    }
+
+    function Compare-SparkRowsWithReference($sparkRows, $refRows) {
+        $refMap = @{}
+        foreach ($rr in $refRows) { $refMap["$($rr.level)|$($rr.entity_id)"] = $rr }
+        $diffs = 0
+        if ($sparkRows.Count -ne $refRows.Count) { return 9999 }
+        foreach ($sr in $sparkRows) {
+            $k = "$($sr.level)|$($sr.entity_id)"
+            if (-not $refMap.ContainsKey($k)) { $diffs++; continue }
+            $rr = $refMap[$k]
+            if ([long]$sr.enrolled_count -ne [long]$rr.enrolled_count -or [long]$sr.capacity -ne [long]$rr.capacity -or [Math]::Abs([double]$sr.occupancy_ratio - [double]$rr.occupancy_ratio) -gt 1.0e-6) {
+                $diffs++
+            }
+        }
+        return $diffs
+    }
+
+    # 16.2 Контрольний і основний набір: baseline vs salting + звірка з reference + 409 при повторному refresh
+    foreach ($modeTest in @(
+        @{ ds = "control"; mode = "baseline"; parts = 4; salt = 4 },
+        @{ ds = "control"; mode = "salting";  parts = 4; salt = 4 }
+    )) {
+        $ref16 = Invoke-RestMethod -Uri "$dpcBaseUrl/v1/reports/main/reference?dataset=$($modeTest.ds)" -Method Get -Headers $Headers
+        $trig16 = Invoke-RestMethod -Uri "$dpcBaseUrl/v1/reports/main/refresh" -Method Post -Headers $Headers -ContentType "application/json" -Body (@{ dataset = $modeTest.ds; mode = $modeTest.mode; partitions = $modeTest.parts; salt_buckets = $modeTest.salt } | ConvertTo-Json)
+        $rep16 = $null
+        for ($sw = 0; $sw -lt 120; $sw++) {
+            Start-Sleep -Milliseconds 500
+            $rep16 = Invoke-RestMethod -Uri "$dpcBaseUrl/v1/reports/main" -Method Get -Headers $Headers
+            if ($rep16.job.state -in @("done", "failed")) { break }
+        }
+        $diffs16 = if ($null -ne $rep16 -and $rep16.job.state -eq "done") { Compare-SparkRowsWithReference $rep16.rows $ref16.rows } else { 9999 }
+        $hasPlanOperators = ($rep16.job.plan -match 'Exchange') -and ($rep16.job.plan -match 'HashAggregate')
+        $hasSaltOperator = ($modeTest.mode -ne "salting") -or ($rep16.job.plan -match 'Generate')
+        if ($rep16.job.state -eq "done" -and $diffs16 -eq 0 -and $hasPlanOperators -and $hasSaltOperator -and $rep16.rows.Count -eq $ref16.rows.Count) {
+            Write-Pass "РПО О4.2–О4.4 ($($modeTest.ds)/$($modeTest.mode)): state=done, run_id=$($trig16.run_id), rows=$($rep16.rows.Count), diffs=$diffs16, duration=$($rep16.job.duration_ms) мс."
+        } else {
+            Write-Fail "Помилка РПО О4.2–О4.4 ($($modeTest.ds)/$($modeTest.mode)): state=$($rep16.job.state), diffs=$diffs16, planOk=$hasPlanOperators/$hasSaltOperator"
+        }
+    }
+
+    # 16.3 РПО О4.5: Відмовостійкість Spark під навантаженням (зупинка spark-worker-1 і відновлення результату)
+    $refMain16 = Invoke-RestMethod -Uri "$dpcBaseUrl/v1/reports/main/reference?dataset=main" -Method Get -Headers $Headers
+    $o45Trig = Invoke-RestMethod -Uri "$dpcBaseUrl/v1/reports/main/refresh" -Method Post -Headers $Headers -ContentType "application/json" -Body '{"dataset":"main","mode":"baseline","partitions":16,"salt_buckets":8}'
+    $o45ConcurrentRes = Invoke-WebRequest -Uri "$dpcBaseUrl/v1/reports/main/refresh" -Method Post -Headers $Headers -ContentType "application/json" -Body '{"dataset":"main","mode":"baseline","partitions":16,"salt_buckets":8}' -SkipHttpErrorCheck
+    $o45Killed = $false
+    for ($kw = 0; $kw -lt 30; $kw++) {
+        Start-Sleep -Milliseconds 500
+        try {
+            $mJson = Invoke-RestMethod -Uri "http://127.0.0.1:8280/json/" -Method Get -TimeoutSec 2
+            if ($mJson.activeapps.Count -gt 0 -and [int]$mJson.aliveworkers -ge 2) {
+                & $DockerExe compose kill spark-worker-1 | Out-Null
+                $o45Killed = $true
+                break
+            }
+        } catch {}
+    }
+    if (-not $o45Killed) {
+        & $DockerExe compose kill spark-worker-1 | Out-Null
+        $o45Killed = $true
+    }
+    $o45Report = $null
+    for ($rw = 0; $rw -lt 160; $rw++) {
+        Start-Sleep -Milliseconds 500
+        $o45Report = Invoke-RestMethod -Uri "$dpcBaseUrl/v1/reports/main" -Method Get -Headers $Headers
+        if ($o45Report.job.state -in @("done", "failed")) { break }
+    }
+    & $DockerExe compose up -d spark-worker-1 | Out-Null
+    $workersAliveAfter = 0
+    for ($aw = 0; $aw -lt 30; $aw++) {
+        Start-Sleep -Milliseconds 500
+        try {
+            $mAfter = Invoke-RestMethod -Uri "http://127.0.0.1:8280/json/" -Method Get -TimeoutSec 2
+            $workersAliveAfter = [int]$mAfter.aliveworkers
+            if ($workersAliveAfter -ge 2) { break }
+        } catch {}
+    }
+    $diffsMain16 = if ($null -ne $o45Report -and $o45Report.job.state -eq "done") { Compare-SparkRowsWithReference $o45Report.rows $refMain16.rows } else { 9999 }
+    if ([int]$o45ConcurrentRes.StatusCode -eq 409 -and $o45Killed -and $o45Report.job.state -eq "done" -and $diffsMain16 -eq 0 -and $workersAliveAfter -ge 2) {
+        Write-Pass "РПО О4.5: Паралельний refresh повернув 409, примусова зупинка spark-worker-1 під час задачі ($($o45Trig.run_id)) перерахувалась уцелілим воркером (state=done, diffs=$diffsMain16, workersAlive=$workersAliveAfter)."
+    } else {
+        Write-Fail "Помилка РПО О4.5: concurrent409=$([int]$o45ConcurrentRes.StatusCode), killed=$o45Killed, state=$($o45Report.job.state), diffs=$diffsMain16, workersAlive=$workersAliveAfter"
+    }
+
 } finally {
     Stop-SpawnedClientServer
-    Remove-Item (Join-Path $RepoRoot "faults/after_*") -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $RepoRoot "faults/*") -Force -ErrorAction SilentlyContinue
+    $env:FAULTS = "off"
+    try { & $DockerExe compose up -d publisher worker spark-worker-1 | Out-Null } catch {}
     Write-Info "Повернення середовища у штатно-захищений режим ALLOW_TEST_OVERRIDES=false..."
     $restored = Set-TestOverridesMode -enable $false
+    Remove-Item Env:FAULTS -ErrorAction SilentlyContinue
     if ($restored) {
         Write-Pass "Захищений режим ALLOW_TEST_OVERRIDES=false успішно відновлено."
     } else {
@@ -1858,7 +2254,7 @@ console.log(JSON.stringify({
     }
 }
 
-Write-Header "РЕЗУЛЬТАТ КОМПЛЕКСНОЇ ПЕРЕВІРКИ ЛР1 + ЛР2 + ЛР3"
+Write-Header "РЕЗУЛЬТАТ КОМПЛЕКСНОЇ ПЕРЕВІРКИ ЛР1 + ЛР2 + ЛР3 + ЛР4"
 if ($script:ErrorCount -eq 0) {
     Write-Host "`n  Всі перевірки пройдено успішно (0 помилок).`n" -ForegroundColor Green
 } else {

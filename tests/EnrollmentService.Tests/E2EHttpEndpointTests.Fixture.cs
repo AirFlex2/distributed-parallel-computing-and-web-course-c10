@@ -27,6 +27,7 @@ public sealed partial class E2EHttpEndpointTests : IClassFixture<WebApplicationF
         {
             builder.UseSetting("DB_CONNECTION_STRING", TestEnvironment.ConnectionString);
             builder.UseSetting("API_AUTH_TOKEN", TestEnvironment.ApiAuthToken);
+            builder.UseSetting("REGISTRATION_EXECUTION_MODE", "dpc_queue");
         });
     }
 

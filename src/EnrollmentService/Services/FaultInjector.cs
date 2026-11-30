@@ -7,17 +7,23 @@ public sealed class SimulatedRayWorkerCrashException : Exception
     public SimulatedRayWorkerCrashException(string message) : base(message) { }
 }
 
-// Web О2.3 та РПО О3.4: Контрольовані відмови (/faults).
+// Web О2.3, О4.4 та РПО О3.4: Контрольовані відмови (/faults).
 // - after_commit_before_response: після COMMIT створення Web-запису, до HTTP-відповіді.
-// - after_effect_before_ack: після застосування ефекту приймачем у БД, до ack завершення задачі (для тестів).
+// - after_effect_before_commit / after_effect_before_ack: після застосування ефекту, до ack задачі.
+// - publisher_before_send: у процесі publisher перед відправкою повідомлення до Kafka (О4.4 Web).
+// - after_external_before_commit: у процесі worker після відповіді external-sim, до фіксації локальної транзакції (О4.4 Web).
 public static class FaultInjector
 {
     public const string AfterCommitBeforeResponseFaultName = "after_commit_before_response";
     public const string AfterEffectBeforeAckFaultName = "after_effect_before_ack";
+    public const string PublisherBeforeSendFaultName = "publisher_before_send";
+    public const string AfterExternalBeforeCommitFaultName = "after_external_before_commit";
 
     // Тестові перехоплювачі виключно для xUnit-тестів в одному процесі (щоб не вбивати процес тест-раннера).
     public static Action<string, Guid, string, string?>? InProcessTestFaultIntercept { get; set; }
     public static Action<string, Guid, string>? InProcessAfterEffectFaultIntercept { get; set; }
+    public static Action<string, Guid, int>? InProcessPublisherFaultIntercept { get; set; }
+    public static Action<string, Guid, Guid, string>? InProcessAfterExternalFaultIntercept { get; set; }
 
     public static void MaybeTriggerAfterCommitBeforeResponse(
         ServiceOptions options,
@@ -74,6 +80,64 @@ public static class FaultInjector
 
         throw new SimulatedRayWorkerCrashException(
             $"Simulated Ray worker crash ({AfterEffectBeforeAckFaultName}) after receiver committed effect for request {requestId}.");
+    }
+
+    public static void MaybeTriggerPublisherBeforeSend(
+        ServiceOptions options,
+        Guid eventId,
+        int batchCount)
+    {
+        if (!TryClaimFaultFlag(options, PublisherBeforeSendFaultName))
+        {
+            return;
+        }
+
+        StructuredJsonLogger.LogEvent(options.InstanceId, "fault.hit", new Dictionary<string, object?>
+        {
+            ["fault"] = PublisherBeforeSendFaultName,
+            ["event_id"] = eventId.ToString("D"),
+            ["batch_count"] = batchCount
+        });
+
+        var intercept = InProcessPublisherFaultIntercept;
+        if (intercept != null)
+        {
+            intercept(options.InstanceId, eventId, batchCount);
+            return;
+        }
+
+        Environment.Exit(137);
+        Environment.FailFast("Controlled fault: publisher_before_send");
+    }
+
+    public static void MaybeTriggerAfterExternalBeforeCommit(
+        ServiceOptions options,
+        Guid operationId,
+        Guid eventId,
+        string externalStatus)
+    {
+        if (!TryClaimFaultFlag(options, AfterExternalBeforeCommitFaultName))
+        {
+            return;
+        }
+
+        StructuredJsonLogger.LogEvent(options.InstanceId, "fault.hit", new Dictionary<string, object?>
+        {
+            ["fault"] = AfterExternalBeforeCommitFaultName,
+            ["operation_id"] = operationId.ToString("D"),
+            ["event_id"] = eventId.ToString("D"),
+            ["external_status"] = externalStatus
+        });
+
+        var intercept = InProcessAfterExternalFaultIntercept;
+        if (intercept != null)
+        {
+            intercept(options.InstanceId, operationId, eventId, externalStatus);
+            return;
+        }
+
+        Environment.Exit(137);
+        Environment.FailFast("Controlled fault: after_external_before_commit");
     }
 
     private static bool TryClaimFaultFlag(ServiceOptions options, string faultName)

@@ -461,6 +461,9 @@ public static class TestEnvironment
             if (!string.IsNullOrWhiteSpace(studentId))
             {
                 await using var cmdStud = new NpgsqlCommand(@"
+                    DELETE FROM processed_messages
+                    WHERE event_id IN (SELECT event_id FROM outbox_events WHERE payload->'data'->>'student_id' = @id);
+                    DELETE FROM outbox_events WHERE payload->'data'->>'student_id' = @id;
                     DELETE FROM decanate_roster WHERE student_id = @id;
                     DELETE FROM enrollment WHERE student_id = @id;
                     DELETE FROM enrollment_requests WHERE student_id = @id;
@@ -472,6 +475,7 @@ public static class TestEnvironment
             if (!string.IsNullOrWhiteSpace(groupId))
             {
                 await using var cmdGrp = new NpgsqlCommand(@"
+                    DELETE FROM outbox_events WHERE entity_type = 'group' AND entity_id = @grpId;
                     DELETE FROM decanate_roster WHERE group_id = @grpId;
                     DELETE FROM enrollment WHERE group_id = @grpId;
                     DELETE FROM enrollment_requests WHERE group_id = @grpId;

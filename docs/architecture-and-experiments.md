@@ -1,6 +1,6 @@
-# Детальна архітектура, механізми надійності та протоколи дослідів (C10, ЛР1–ЛР3)
+# Детальна архітектура, механізми надійності та протоколи дослідів (C10, ЛР1–ЛР4)
 
-Цей документ є технічним додатком до основного [README.md](../README.md) і містить розгорнуті схеми, опис внутрішніх механізмів синхронізації, діаграми станів та повні експериментальні таблиці за лабораторними роботами №1–3.
+Цей документ є технічним додатком до основного [README.md](../README.md) і містить розгорнуті схеми, опис внутрішніх механізмів синхронізації, діаграми станів та повні експериментальні таблиці за лабораторними роботами №1–4.
 
 ---
 
@@ -177,3 +177,84 @@ erDiagram
   - `DPC_EXECUTION_BACKEND=ray`: `GET /metrics` -> `dpc_execution_backend="ray"`, заявка `done` з `worker_id = ray:ray-worker:pid-...`.
   - `DPC_EXECUTION_BACKEND=local`: `GET /metrics` -> `dpc_execution_backend="local"`, заявка `done` з `worker_id = inproc:app-a` без звернення до Ray-кластера.
 - **РПО О3.2 та О3.4**: при `IN_FLIGHT_LIMIT=2` на пакеті з 6 заявок `max_in_flight_observed = 2`; при увімкненому `FAULTS=on` та прапорці `/faults/after_effect_before_ack` зафіксовано `fault.hit`, автоматичний retry у Ray і ідемпотентний підсумок `dpc_applied_effects = done | delivery_count=2`, `roster_count = 1`, `invariant_holds = true`.
+
+---
+
+## 6. Архітектура, контракти та протоколи дослідів ЛР4 (Web + РПО)
+
+### 6.1 Схема даних ЛР4 (`migrations/014_lr4_async_outbox_and_spark_reports.sql`) і порівняльна межа
+
+- **Таблиці ЛР4** (додано в міграції `014` без зміни `001`–`013`):
+  - `operations` (`id`, `enrollment_id`, `student_id`, `kind`, `status IN ('pending','running','succeeded','failed')`, `version`, `idempotency_key`, `request_payload_hash`, `result_json`, `error`, `created_at`, `updated_at`) — стан асинхронної реєстрації для клієнтського опитування.
+  - `outbox_events` (`id`, `aggregate_type`, `aggregate_id`, `partition_key`, `event_type`, `payload_json`, `created_at`, `published_at`) — журнал вихідних подій з частковим індексом за `published_at IS NULL`.
+  - `processed_messages` (`message_id`, `consumer`, `processed_at`) — журнал дедуплікації на стороні Kafka-консюмера (`kafka-worker`).
+  - `notifications` (`id`, `student_id`, `enrollment_id`, `operation_id`, `kind`, `title`, `body_json`, `created_at`) — підсумкові сповіщення студента (`registration.succeeded`, `registration.failed`) без API/WS ЛР5.
+  - `spark_report_runs` (`run_id`, `spark_job_id`, `dataset`, `mode`, `partitions`, `salt_buckets`, `state`, `started_at`, `finished_at`, `duration_ms`, `error`, `plan_text`, `stage_metrics_json`, `rows_json`) — історія й опубліковані знімки пакетних звітів Spark.
+  - `enrollment_requests.execution_channel` (`'dpc_queue' | 'kafka_outbox'`) — розмежування каналів виконання між чергою РПО ЛР1–ЛР3 і outbox-каналом Web ЛР4.
+- **Збереження вихідного режиму (до коміту `92cb00b`)**: при `REGISTRATION_EXECUTION_MODE=dpc_queue` маршрут `POST /v1/enrollments/{id}/registrations` працює через `enrollment_requests` і `RayTaskClient`; за замовчуванням у ЛР4 увімкнено `REGISTRATION_EXECUTION_MODE=kafka_outbox`.
+
+### 6.2 Контур Web ЛР4 (О4.1–О4.5): Outbox, Kafka, `external-sim` та збої
+
+```mermaid
+sequenceDiagram
+    participant Client as Web UI :3000
+    participant API as app-a / app-b
+    participant DB as PostgreSQL 16
+    participant Pub as outbox-publisher
+    participant Kafka as Kafka domain-events (3 part.)
+    participant Worker as kafka-worker
+    participant Sim as external-sim :8090
+
+    Client->>API: POST /v1/enrollments/{id}/registrations (Idempotency-Key)
+    API->>DB: TX: operations(pending) + outbox_events(registration.requested)
+    API-->>Client: 202 Accepted (Location: /v1/operations/{op}, Retry-After: 2)
+    Pub->>DB: SELECT ... WHERE published_at IS NULL FOR UPDATE SKIP LOCKED
+    Pub->>Kafka: ProduceAsync(key=student_id, event_id=id)
+    Pub->>DB: UPDATE outbox_events SET published_at = NOW()
+    Kafka-->>Worker: ConsumeAsync (group=decanate-registration-worker)
+    Worker->>DB: Перевірка processed_messages (skip якщо вже оброблено)
+    Worker->>Sim: POST /registrations (Idempotency-Key: opId)
+    Sim-->>Worker: 200 accepted (effect_id=dec-...) або 503 / rejected
+    Worker->>DB: TX: processed_messages + decanate_roster + enrollment(confirmed) + operations(v3) + notifications
+    Client->>API: GET /v1/operations/{op} (backoff >= Retry-After)
+    API-->>Client: 200 OK (status=succeeded/failed)
+```
+
+- **Гарантії узгодженості та захисту**:
+  - У межах транзакції `CreateEnrollmentAsync` додатково записуються `enrollment.created` та (при `available == 0`) `group.full` з `partition_key = student_id`.
+  - Під час `operations.status IN ('pending', 'running')` спроби `PATCH /v1/enrollments/{id}` або `POST .../cancel` відхиляються з `409 Conflict` (`registration_in_progress`), а фонове прострочення `ExpireStaleHeldEnrollmentsAsync` пропускає такі записи.
+  - Читання чужої або відсутньої операції `GET /v1/operations/{op}` повертає `404`.
+  - При `503 Service Unavailable` від `external-sim` (`SIM_ERROR_SHARE=0.05` або `/admin/unavailable?seconds=3`) `kafka-worker` витримує `Retry-After` і виконує повторний запит з тим самим `Idempotency-Key`, **не позначаючи операцію `failed` до отримання остаточного рішення**.
+  - Предметна відмова симулятора (`rejected`, наприклад `«Академічна заборгованість»`) фіксує `operations.status = failed`, створює `notifications(kind='registration.failed')`, зберігає запис у стані `held` без створення рядка в `decanate_roster`.
+- **Зафіксовані живі протоколи збоїв та клієнта (Web О4.4–О4.5)**:
+  - *Збій `publisher_before_send`*: прапорець `faults/publisher_before_send` викликав `fault.hit` (`exit 137`) в `outbox-publisher` з `event_id = 1b56a15a-...` до надсилання в Kafka; контейнер перезапустився за ~0.7 с і опублікував ту саму подію без втрати (`succeeded`, `v3`).
+  - *Збій `after_external_before_commit`*: `external-sim` повернув `accepted` для ключа `3b73683f-...`, `kafka-worker` зафіксував `fault.hit` (`exit 137`) до коміту транзакції; після авторестарту воркер повторно звернувся з тим самим ключем, `external-sim` відповів `"event": "repeat"` без другого ефекту, а БД зафіксувала рівно `1` запис у `decanate_roster` і `1` сповіщення.
+  - *Тимчасова `503` (`/admin/unavailable?seconds=3`)*: `kafka-worker` виконав 2 повтори `external_sim_temporary_unavailable` (`retry_after_s=2`) й довів операцію до `succeeded` (`v3`).
+  - *Браузерний UI (`client/index.html`, `client/api.js`)*: у Chromium (`http://localhost:3000`) перевірено `#btnRunWebLab4Scenario` (`7/7`, `succeeded`) та ручне натискання **«У відомість»** — кнопка миттєво стала `disabled` (`у виконанні`), бейдж пройшов `pending -> running -> succeeded`, запис перейшов у `confirmed v2` (`effect_id=dec-26008ae0d1`) без помилок консолі чи CORS.
+
+### 6.3 Контур РПО ЛР4 (О4.1–О4.5): Parquet зі skew, Spark SQL і відмовостійкість
+
+- **Параметри генерації та артефакти Parquet (`tools/generate_parquet.py`, `pyarrow 19.0.1`)**:
+  - `control` (`--preset control`): `20` рядків, `seed = 42`, `hot_key = DISC-001` (`8` рядків, `measured_hot_share = 0.4`), `zero_enrollment_discipline = DISC-005` (`0` записів), загальний розмір `5 312` байт (`disciplines.parquet = 2 509` Б, `enrollments_history = 2 803` Б).
+  - `main` (`--preset main --rows 2000000 --hot-share 0.4 --seed 42 --parts 16`): `2 000 000` рядків у 16 партиціях, `hot_key = DISC-001` (`800 000` рядків, `measured_hot_share = 0.4`), `zero_enrollment_discipline = DISC-024`, загальний розмір `102 081 046` байт (`disciplines.parquet = 3 550` Б, `enrollments_history = 102 077 496` Б).
+- **Конфігурація Spark-кластера (`configs/spark/spark-defaults.conf`, `compose.yaml`)**:
+  - `Apache Spark 3.5.5` (`spark-master` + `spark-worker-1` + `spark-worker-2`, по `2` ядра та `2 GiB` ОЗУ на воркер); `spark.sql.adaptive.enabled = false`, `spark.sql.autoBroadcastJoinThreshold = -1` (для прозорого й відтворюваного порівняння `SortMergeJoin` + `salting`), `spark.task.maxFailures = 4`, історія подій у `/data/spark/spark-events`.
+- **Порівняння фізичних планів (`explain("formatted")`)**:
+  - **`baseline`**: `Scan parquet` (`disciplines`, `enrollments_history` з `PushedFilters: [IsNotNull(discipline_id)]`) -> `Exchange(hashpartitioning(discipline_id, 16))` -> `SortMergeJoin LeftOuter` -> двофазний `HashAggregate` (рівень дисципліни, з подальшим кешуванням для факультетів) -> `Exchange(rangepartitioning)` -> `Sort`.
+  - **`salting` (`salt_buckets = 8`)**: таблиця `disciplines` розгортається (`Generate(explode(sequence(0, 7)))`), таблиця `enrollments_history` отримує детерміновану сіль `pmod(xxhash64(enrollment_id), 8)`, після чого `Exchange(hashpartitioning(discipline_id, _salt, 16))` -> `SortMergeJoin LeftOuter` -> часткова агрегація з сіллю (`HashAggregate`) -> фінальне підсумовування по `discipline_id` без солі (`Exchange` + `HashAggregate`).
+- **Заміри РПО О4.4 на `main` (`partitions=16, salt_buckets=8`, 3 незалежні прогони, `diffs = 0` vs `reference` у всіх 6 запусках)**:
+
+| Режим | Прогін | `run_id` | Загальний час (мс) | Stage 4 (16 задач) min / med / max (мс) | Розкид Stage 4 (мс / `max/med`) | Записи Stage 4 max / med | Перекіс записів (`max/med`) | Загальний Shuffle Read / Write (байт) |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `baseline` | 1 | `rpt-20261130075026-fffa2` | `15122.84` | `49 / 130.0 / 659` | `610` (`5.069x`) | `895 240 / 76 191.5` | `11.75x` | `155 130 096 / 77 570 213` |
+| `baseline` | 2 | `rpt-20261130075047-e38e2` | `15215.95` | `52 / 142.5 / 618` | `566` (`4.337x`) | `895 240 / 76 191.5` | `11.75x` | `155 130 096 / 77 570 213` |
+| `baseline` | 3 | `rpt-20261130075107-d4837` | `15076.64` | `53 / 153.0 / 596` | `543` (`3.895x`) | `895 240 / 76 191.5` | `11.75x` | `155 130 096 / 77 570 213` |
+| `salting` | 1 | `rpt-20261130075127-b9160` | `15694.98` | `57 / 137.0 / 587` | `530` (`4.285x`) | `223 625 / 124 003` | `1.80x` | `80 527 374 / 80 498 826` |
+| `salting` | 2 | `rpt-20261130075147-a7eab` | `15499.07` | `73 / 157.5 / 558` | `485` (`3.543x`) | `223 625 / 124 003` | `1.80x` | `80 527 374 / 80 498 826` |
+| `salting` | 3 | `rpt-20261130075208-57796` | `15407.33` | `60 / 135.5 / 574` | `514` (`4.236x`) | `223 625 / 124 003` | `1.80x` | `80 527 374 / 80 498 826` |
+
+- **Технічна інтерпретація О4.4**: двоступеневий `salting` зменшив концентрацію гарячого ключа `DISC-001` (`800 000` рядків) у 16-задачній стадії join у **4 рази за максимальним навантаженням на задачу** (`895 240 -> 223 625` рядків; співвідношення `max/med` за записами впало з `11.75x` до `1.80x`) та скоротив максимальну тривалість задачі Stage 4 (`596–659` мс -> `558–587` мс). Водночас повний час `spark-submit` у `salting` виявився на `0.3–0.5 с` більшим за `baseline` (`15.41–15.69 с` проти `15.08–15.22 с`), оскільки на 2 млн легких рядків (простий `count` без важкої бізнес-функції) фіксовані витрати запуску JVM/`spark-submit` (~`11–12 с`), розмноження таблиці `disciplines` (`Generate(explode)`) і додатковий етап `HashAggregate` перевищують виграш у самому join-шарі — цей компроміс чесно задокументовано без штучного «підганяння».
+- **Відмовостійкість РПО О4.5 (`app-20261130075701-0008`, `rpt-20261130075659-a7601`)**:
+  - Під час виконання `baseline` на `main` (`active_workers = 2`, `completed_tasks_at_kill = 2`) о `2026-11-30T07:57:06.676Z` виконано примусову зупинку `docker compose kill spark-worker-1`.
+  - В event-лозі зафіксовано втрату виконавця (`SparkListenerExecutorRemoved` для `Executor ID: "1"`, `SparkListenerBlockManagerRemoved`, `ExecutorLostFailure`: `worker lost: 172.18.0.12:40931 got disassociated`) і `failed_tasks = 2` у Stage 2 (`Tasks 3, 5`).
+  - Уцілілий `executor 0` автоматично перерахував втрачені задачі й довів звіт до `state = done` за `15 502.76 мс` з нульовою розбіжністю проти еталона (`diffs = 0`). Після `docker compose up -d spark-worker-1` кластер повернувся до `aliveworkers = 2`.

@@ -168,7 +168,7 @@
     <!-- ЧАСТИНА А: КУРС «ОБМІН ДАНИМИ У WEB-ЗАСТОСУНКАХ» (ЛР1–ЛР3)          -->
     <!-- ================================================================== -->
     <div class="section-banner web">
-        <span>ЧАСТИНА А. Курс «Обмін даними у Web-застосунках» (ЛР1–ЛР3: Вхід, RBAC, CORS, Ідемпотентність, Курсор)</span>
+        <span>ЧАСТИНА А. Курс «Обмін даними у Web-застосунках» (ЛР1–ЛР4: Вхід, RBAC, CORS, Ідемпотентність, Асинхронні операції Kafka/Outbox)</span>
         <span id="webStudentStatusBadge" class="badge badge-ok">Сесія не активна</span>
     </div>
 
@@ -196,6 +196,7 @@
         </div>
         <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
             <button class="teal" id="btnRunWebLab3Scenario">Автосценарій Web ЛР3 (О3.1–О3.4: 401 &rarr; Вхід &rarr; Запис &rarr; PATCH &rarr; 403 &rarr; 404 чужого &rarr; staff &rarr; Logout)</button>
+            <button class="teal" id="btnRunWebLab4Scenario" style="background-color: #0d9488;">Автосценарій Web ЛР4 (О4.1–О4.5: POST 202 + Location + Retry-After &rarr; Polling /v1/operations/{op})</button>
         </div>
     </div>
 
@@ -239,11 +240,12 @@
                 <label for="traceparentInput">Заголовок W3C traceparent (Д1.4):</label>
                 <input type="text" id="traceparentInput" value="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01">
             </div>
-            <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px;">
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; align-items: center;">
                 <button class="teal" id="btnCreateWebEnrollment">1. Записатися: POST /v1/enrollments (201 Created)</button>
                 <button class="teal" id="btnRegisterWebEnrollmentToRoster" style="display: none; background-color: #0d9488;">2. Зареєструвати створений запис у відомості (POST /registrations)</button>
                 <button class="secondary" id="btnRunWebBoundaryTests">Автотест Д1.1/Д1.5 (Вікно [opens_at, closes_at) + ЄКТС 30.0 vs 30.5)</button>
                 <button class="danger" id="btnRunWebProblemDetailsTests">Автотест Problem Details (400 / 404 / 409 / 422)</button>
+                <span id="webAsyncOpBadge" class="badge badge-warn" style="display: none;">Операція: —</span>
             </div>
             <div id="webMainOpResult" class="log-box" style="margin-top: 12px; height: 175px;">Очікування виконання головної операції POST /v1/enrollments...</div>
         </div>

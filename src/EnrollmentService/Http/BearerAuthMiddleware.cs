@@ -56,12 +56,14 @@ public sealed class BearerAuthMiddleware
         bool isWebOnlyRoute = path.StartsWithSegments("/v1/auth/logout", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/me", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/enrollments", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/v1/operations", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/groups", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/students", StringComparison.OrdinalIgnoreCase);
 
         bool isDpcServiceOnlyRoute = path.StartsWithSegments("/metrics", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/admin", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/compute", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/v1/reports", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/internal", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/group-seats", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/decanate-roster", StringComparison.OrdinalIgnoreCase)

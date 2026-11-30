@@ -164,3 +164,56 @@ public sealed record ComputeResponseDto(
     [property: JsonPropertyName("instance_id")] string InstanceId,
     [property: JsonPropertyName("result")] ComputeResultDetailsDto Result
 );
+
+// РПО ЛР4 (О4.2–О4.5): Пакетний звіт Apache Spark про заповненість дисциплін та факультетів
+public sealed class SparkReportRefreshRequestDto
+{
+    [JsonPropertyName("dataset")]
+    public string? Dataset { get; set; }
+
+    [JsonPropertyName("mode")]
+    public string? Mode { get; set; }
+
+    [JsonPropertyName("partitions")]
+    public int? Partitions { get; set; }
+
+    [JsonPropertyName("salt_buckets")]
+    public int? SaltBuckets { get; set; }
+}
+
+public sealed record SparkReportRowDto(
+    [property: JsonPropertyName("level")] string Level,
+    [property: JsonPropertyName("entity_id")] string EntityId,
+    [property: JsonPropertyName("code")] string? Code,
+    [property: JsonPropertyName("title")] string Title,
+    [property: JsonPropertyName("faculty_id")] string FacultyId,
+    [property: JsonPropertyName("faculty_name")] string FacultyName,
+    [property: JsonPropertyName("enrolled_count")] long EnrolledCount,
+    [property: JsonPropertyName("capacity")] long Capacity,
+    [property: JsonPropertyName("available_seats")] long AvailableSeats,
+    [property: JsonPropertyName("occupancy_ratio")] double OccupancyRatio,
+    [property: JsonPropertyName("occupancy_percent")] double OccupancyPercent
+);
+
+public sealed record SparkReportJobDto(
+    [property: JsonPropertyName("run_id")] string RunId,
+    [property: JsonPropertyName("spark_job_id")] string? SparkJobId,
+    [property: JsonPropertyName("dataset")] string Dataset,
+    [property: JsonPropertyName("mode")] string Mode,
+    [property: JsonPropertyName("partitions")] int Partitions,
+    [property: JsonPropertyName("salt_buckets")] int SaltBuckets,
+    [property: JsonPropertyName("state")] string State,
+    [property: JsonPropertyName("started_at")] DateTimeOffset StartedAt,
+    [property: JsonPropertyName("finished_at")] DateTimeOffset? FinishedAt,
+    [property: JsonPropertyName("duration_ms")] double? DurationMs,
+    [property: JsonPropertyName("error")] string? Error,
+    [property: JsonPropertyName("plan")] string? Plan,
+    [property: JsonPropertyName("stage_metrics")] System.Text.Json.JsonElement? StageMetrics
+);
+
+public sealed record SparkReportResponseDto(
+    [property: JsonPropertyName("job")] SparkReportJobDto Job,
+    [property: JsonPropertyName("rows")] IReadOnlyList<SparkReportRowDto> Rows,
+    [property: JsonPropertyName("by_discipline")] IReadOnlyList<System.Text.Json.JsonElement> ByDiscipline,
+    [property: JsonPropertyName("by_faculty")] IReadOnlyList<System.Text.Json.JsonElement> ByFaculty
+);

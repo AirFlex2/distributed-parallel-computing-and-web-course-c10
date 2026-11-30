@@ -362,3 +362,9 @@ MigrationBackup/
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
 /1_10 (1).docx
+
+# Generated Apache Spark Parquet datasets, event logs, reports, and transient fault flags (ЛР4)
+/data/spark/
+/faults/*
+!/faults/.gitkeep
+

@@ -17,6 +17,76 @@ services:
       timeout: 3s
       retries: 10
 
+  broker:
+    image: apache/kafka:3.9.0
+    container_name: dpc-c10-broker
+    hostname: broker
+    environment:
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://broker:9092,EXTERNAL://localhost:9094"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT"
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@broker:9093"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+    ports:
+      - "127.0.0.1:9094:9094"
+    volumes:
+      - kafkadata:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  broker-init:
+    image: apache/kafka:3.9.0
+    container_name: dpc-c10-broker-init
+    command: ["sh", "/scripts/topics.sh"]
+    environment:
+      BOOTSTRAP: "broker:9092"
+      KAFKA_DOMAIN_EVENTS_TOPIC: "${KAFKA_DOMAIN_EVENTS_TOPIC:-domain-events}"
+      KAFKA_DOMAIN_EVENTS_PARTITIONS: "3"
+    volumes:
+      - ./configs/kafka:/scripts:ro
+    depends_on:
+      broker:
+        condition: service_healthy
+    restart: "no"
+
+  external-sim:
+    build:
+      context: ./external-sim
+      dockerfile: Dockerfile
+    container_name: dpc-c10-external-sim
+    hostname: external-sim
+    environment:
+      SIM_NAME: "decanate"
+      SIM_ROUTE: "/registrations"
+      SIM_DELAY_MS: "${SIM_DELAY_MS:-1000-5000}"
+      SIM_REJECT_SHARE: "${SIM_REJECT_SHARE:-0.10}"
+      SIM_ERROR_SHARE: "${SIM_ERROR_SHARE:-0.05}"
+      SIM_REJECT_REASONS: "${SIM_REJECT_REASONS:-Академічна заборгованість}"
+      SIM_SEED: "${SIM_SEED:-42}"
+      SIM_STATE_FILE: "/data/state.jsonl"
+    ports:
+      - "127.0.0.1:8090:8000"
+    volumes:
+      - simdata:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
   app-a:
     build:
       context: .
@@ -34,6 +104,8 @@ services:
       postgres:
         condition: service_healthy
       ray-head:
+        condition: service_healthy
+      broker:
         condition: service_healthy
     environment:
       ASPNETCORE_ENVIRONMENT: "${ASPNETCORE_ENVIRONMENT:-Development}"
@@ -63,6 +135,15 @@ services:
       CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}"
       DEMO_STUDENT_PASSWORD: "${DEMO_STUDENT_PASSWORD:-StudentPass2026!}"
       DEMO_STAFF_PASSWORD: "${DEMO_STAFF_PASSWORD:-StaffPass2026!}"
+      REGISTRATION_EXECUTION_MODE: "${REGISTRATION_EXECUTION_MODE:-kafka_outbox}"
+      KAFKA_BOOTSTRAP_SERVERS: "${KAFKA_BOOTSTRAP_SERVERS:-broker:9092}"
+      KAFKA_DOMAIN_EVENTS_TOPIC: "${KAFKA_DOMAIN_EVENTS_TOPIC:-domain-events}"
+      KAFKA_WORKER_GROUP_ID: "${KAFKA_WORKER_GROUP_ID:-registration-worker}"
+      EXTERNAL_SIM_URL: "${EXTERNAL_SIM_URL:-http://external-sim:8000}"
+      OPERATION_RETRY_AFTER_SECONDS: "${OPERATION_RETRY_AFTER_SECONDS:-2}"
+      SPARK_RUNNER_URL: "${SPARK_RUNNER_URL:-http://spark-runner:8000}"
+      SPARK_DEFAULT_DATASET: "${SPARK_DEFAULT_DATASET:-main}"
+      SPARK_DEFAULT_PARTITIONS: "${SPARK_DEFAULT_PARTITIONS:-16}"
     volumes:
       - ./faults:/faults
     healthcheck:
@@ -89,6 +170,8 @@ services:
       postgres:
         condition: service_healthy
       ray-head:
+        condition: service_healthy
+      broker:
         condition: service_healthy
     environment:
       ASPNETCORE_ENVIRONMENT: "${ASPNETCORE_ENVIRONMENT:-Development}"
@@ -118,6 +201,15 @@ services:
       CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}"
       DEMO_STUDENT_PASSWORD: "${DEMO_STUDENT_PASSWORD:-StudentPass2026!}"
       DEMO_STAFF_PASSWORD: "${DEMO_STAFF_PASSWORD:-StaffPass2026!}"
+      REGISTRATION_EXECUTION_MODE: "${REGISTRATION_EXECUTION_MODE:-kafka_outbox}"
+      KAFKA_BOOTSTRAP_SERVERS: "${KAFKA_BOOTSTRAP_SERVERS:-broker:9092}"
+      KAFKA_DOMAIN_EVENTS_TOPIC: "${KAFKA_DOMAIN_EVENTS_TOPIC:-domain-events}"
+      KAFKA_WORKER_GROUP_ID: "${KAFKA_WORKER_GROUP_ID:-registration-worker}"
+      EXTERNAL_SIM_URL: "${EXTERNAL_SIM_URL:-http://external-sim:8000}"
+      OPERATION_RETRY_AFTER_SECONDS: "${OPERATION_RETRY_AFTER_SECONDS:-2}"
+      SPARK_RUNNER_URL: "${SPARK_RUNNER_URL:-http://spark-runner:8000}"
+      SPARK_DEFAULT_DATASET: "${SPARK_DEFAULT_DATASET:-main}"
+      SPARK_DEFAULT_PARTITIONS: "${SPARK_DEFAULT_PARTITIONS:-16}"
     volumes:
       - ./faults:/faults
     healthcheck:
@@ -127,6 +219,67 @@ services:
       retries: 10
       start_period: 3s
     stop_grace_period: 60s
+
+  publisher:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: dpc-c10-publisher
+    hostname: publisher
+    command: ["--publisher"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+      broker-init:
+        condition: service_completed_successfully
+    environment:
+      ASPNETCORE_ENVIRONMENT: "${ASPNETCORE_ENVIRONMENT:-Development}"
+      INSTANCE_ID: "publisher"
+      DB_CONNECTION_STRING: "${DB_CONNECTION_STRING:-Host=postgres;Port=5432;Database=dpc_c10;Username=dpc_user;Password=dpc_password;Maximum Pool Size=10}"
+      KAFKA_BOOTSTRAP_SERVERS: "${KAFKA_BOOTSTRAP_SERVERS:-broker:9092}"
+      KAFKA_DOMAIN_EVENTS_TOPIC: "${KAFKA_DOMAIN_EVENTS_TOPIC:-domain-events}"
+      OUTBOX_POLL_INTERVAL_MS: "${OUTBOX_POLL_INTERVAL_MS:-250}"
+      OUTBOX_BATCH_SIZE: "${OUTBOX_BATCH_SIZE:-50}"
+      FAULTS: "${FAULTS:-off}"
+      FAULTS_DIR: "/faults"
+      ENABLE_WORKERS: "false"
+    volumes:
+      - ./faults:/faults
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: dpc-c10-kafka-worker
+    hostname: worker
+    command: ["--worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+      broker-init:
+        condition: service_completed_successfully
+      external-sim:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: "${ASPNETCORE_ENVIRONMENT:-Development}"
+      INSTANCE_ID: "worker"
+      DB_CONNECTION_STRING: "${DB_CONNECTION_STRING:-Host=postgres;Port=5432;Database=dpc_c10;Username=dpc_user;Password=dpc_password;Maximum Pool Size=10}"
+      KAFKA_BOOTSTRAP_SERVERS: "${KAFKA_BOOTSTRAP_SERVERS:-broker:9092}"
+      KAFKA_DOMAIN_EVENTS_TOPIC: "${KAFKA_DOMAIN_EVENTS_TOPIC:-domain-events}"
+      KAFKA_WORKER_GROUP_ID: "${KAFKA_WORKER_GROUP_ID:-registration-worker}"
+      EXTERNAL_SIM_URL: "${EXTERNAL_SIM_URL:-http://external-sim:8000}"
+      EXTERNAL_SIM_TIMEOUT_MS: "${EXTERNAL_SIM_TIMEOUT_MS:-8000}"
+      FAULTS: "${FAULTS:-off}"
+      FAULTS_DIR: "/faults"
+      ENABLE_WORKERS: "false"
+    volumes:
+      - ./faults:/faults
+    restart: unless-stopped
 
   ray-head:
     build:
@@ -178,6 +331,97 @@ services:
     volumes:
       - ./faults:/faults
 
+  spark-master:
+    build:
+      context: .
+      dockerfile: spark/Dockerfile
+    container_name: dpc-c10-spark-master
+    hostname: spark-master
+    command: ["spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master"]
+    environment:
+      SPARK_CONF_DIR: "/opt/spark-conf"
+    ports:
+      - "127.0.0.1:8280:8080"
+    volumes:
+      - ./data/spark:/data
+      - ./configs/spark/spark-defaults.conf:/opt/spark-conf/spark-defaults.conf:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  spark-worker-1:
+    build:
+      context: .
+      dockerfile: spark/Dockerfile
+    container_name: dpc-c10-spark-worker-1
+    hostname: spark-worker-1
+    command: ["spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077", "--cores", "2", "--memory", "1536m"]
+    environment:
+      SPARK_CONF_DIR: "/opt/spark-conf"
+      SPARK_WORKER_WEBUI_PORT: "8081"
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    volumes:
+      - ./data/spark:/data
+      - ./configs/spark/spark-defaults.conf:/opt/spark-conf/spark-defaults.conf:ro
+    restart: unless-stopped
+
+  spark-worker-2:
+    build:
+      context: .
+      dockerfile: spark/Dockerfile
+    container_name: dpc-c10-spark-worker-2
+    hostname: spark-worker-2
+    command: ["spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077", "--cores", "2", "--memory", "1536m"]
+    environment:
+      SPARK_CONF_DIR: "/opt/spark-conf"
+      SPARK_WORKER_WEBUI_PORT: "8082"
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    volumes:
+      - ./data/spark:/data
+      - ./configs/spark/spark-defaults.conf:/opt/spark-conf/spark-defaults.conf:ro
+    restart: unless-stopped
+
+  spark-runner:
+    build:
+      context: .
+      dockerfile: spark/Dockerfile
+    container_name: dpc-c10-spark-runner
+    hostname: spark-runner
+    command: ["python", "/runner/runner.py"]
+    environment:
+      SPARK_CONF_DIR: "/opt/spark-conf"
+      SPARK_MASTER: "spark://spark-master:7077"
+      SPARK_SUBMIT_CONF: "spark.ui.port=4040,spark.executor.memory=1g,spark.executor.cores=2"
+      DATA_DIR: "/data"
+      JOBS_DIR: "/jobs"
+    ports:
+      - "127.0.0.1:4040:4040"
+      - "127.0.0.1:8095:8000"
+    depends_on:
+      spark-master:
+        condition: service_healthy
+      spark-worker-1:
+        condition: service_started
+      spark-worker-2:
+        condition: service_started
+    volumes:
+      - ./data/spark:/data
+      - ./spark/jobs:/jobs:ro
+      - ./configs/spark/spark-defaults.conf:/opt/spark-conf/spark-defaults.conf:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
   nginx:
     image: nginx:1.27-alpine
     container_name: dpc-c10-nginx
@@ -194,3 +438,5 @@ services:
 
 volumes:
   pgdata:
+  kafkadata:
+  simdata:

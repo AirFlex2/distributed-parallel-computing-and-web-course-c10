@@ -28,12 +28,15 @@ builder.Services.Configure<HostOptions>(opts =>
 });
 
 bool migrateOnly = args.Contains("--migrate-only", StringComparer.OrdinalIgnoreCase);
+bool publisherMode = args.Contains("--publisher", StringComparer.OrdinalIgnoreCase);
+bool workerMode = args.Contains("--worker", StringComparer.OrdinalIgnoreCase);
+bool backgroundRunnerMode = migrateOnly || publisherMode || workerMode;
 
 builder.Services
     .AddInfrastructureServices(builder.Configuration, out var serviceOptions)
     .AddRepositories()
     .AddApplicationServices()
-    .AddWorkerProcessing(migrateOnly)
+    .AddWorkerProcessing(backgroundRunnerMode)
     .AddObservability();
 
 // П. 3 (Д1.4): Замінюємо стандартний ConsoleLifetime на no-op реалізацію, щоб Kestrel
@@ -65,6 +68,43 @@ using (var scope = app.Services.CreateScope())
 
 if (migrateOnly)
 {
+    return;
+}
+
+if (publisherMode || workerMode)
+{
+    using var workerCts = new CancellationTokenSource();
+    var regs = new List<IDisposable>();
+    try
+    {
+        regs.Add(PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx =>
+        {
+            ctx.Cancel = true;
+            workerCts.Cancel();
+        }));
+        regs.Add(PosixSignalRegistration.Create(PosixSignal.SIGINT, ctx =>
+        {
+            ctx.Cancel = true;
+            workerCts.Cancel();
+        }));
+    }
+    catch (PlatformNotSupportedException)
+    {
+    }
+
+    if (publisherMode)
+    {
+        var publisher = app.Services.GetRequiredService<OutboxPublisherService>();
+        await publisher.RunAsync(workerCts.Token);
+    }
+    else
+    {
+        var kafkaWorker = app.Services.GetRequiredService<KafkaRegistrationWorkerService>();
+        await kafkaWorker.RunAsync(workerCts.Token);
+    }
+
+    GC.KeepAlive(regs);
+    foreach (var r in regs) r.Dispose();
     return;
 }
 
@@ -135,10 +175,12 @@ app.UseMiddleware<BearerAuthMiddleware>();
 app.MapDiagnosticsEndpoints();
 app.MapAuthEndpoints();
 app.MapEnrollmentEndpoints();
+app.MapOperationEndpoints();
 app.MapEnrollmentRequestEndpoints();
 app.MapGroupEndpoints();
 app.MapAdminEndpoints();
 app.MapComputeEndpoints();
+app.MapReportEndpoints();
 app.MapInternalReceiverEndpoints();
 
 app.Run();

@@ -410,6 +410,29 @@ function sleepMs(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+async function fetchWithIdempotentRetry(url, fetchOptions, maxRetries = 2) {
+    let lastError = null;
+    for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+        try {
+            const res = await fetch(url, fetchOptions);
+            if ((res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) && attempt <= maxRetries) {
+                const delayMs = computeWebRetryDelayMs(attempt, res.headers.get('Retry-After'));
+                await sleepMs(delayMs);
+                continue;
+            }
+            return res;
+        } catch (err) {
+            lastError = err;
+            if (attempt <= maxRetries) {
+                const delayMs = computeWebRetryDelayMs(attempt, null);
+                await sleepMs(delayMs);
+                continue;
+            }
+        }
+    }
+    throw lastError || new Error('Network error during idempotent request');
+}
+
 // Головна операція (О1.4, О1.7, О2.2, О2.4): POST /v1/enrollments із Idempotency-Key,
 // повторними спробами (exponential backoff + jitter + Retry-After) та захистом від хибного успіху («Результат невідомий»).
 async function createWebEnrollment(overrideGroupId = null, overrideStudentId = null, customOptions = {}) {
@@ -646,11 +669,36 @@ function loadPendingRegistrationsFromStorage() {
         if (!raw) return;
         const obj = JSON.parse(raw);
         for (const [k, v] of Object.entries(obj)) {
-            if (v && v.requestId) {
+            if (v && (v.operationId || v.requestId)) {
                 pendingRegistrations.set(k, v);
             }
         }
     } catch { /* ignore storage errors */ }
+}
+
+function updateWebAsyncOpBadge(status, labelText) {
+    const badge = document.getElementById('webAsyncOpBadge');
+    if (!badge) return;
+    if (!status) {
+        badge.style.display = 'none';
+        return;
+    }
+    badge.style.display = 'inline-block';
+    badge.textContent = labelText || `Операція: ${status}`;
+    badge.className = 'badge ' + (
+        status === 'succeeded' || status === 'done'
+            ? 'badge-ok'
+            : (status === 'failed' || status === 'rejected' ? 'badge-fail' : 'badge-warn')
+    );
+}
+
+function parseRetryAfterSeconds(headerValue, fallbackSeconds = 1) {
+    if (!headerValue) return fallbackSeconds;
+    const parsed = parseFloat(headerValue);
+    if (!isNaN(parsed) && parsed >= 0) {
+        return Math.min(10, Math.max(0.5, parsed));
+    }
+    return fallbackSeconds;
 }
 
 function setEnrollmentRowButtonsDisabled(enrollmentId, disabled) {
@@ -662,7 +710,8 @@ function setEnrollmentRowButtonsDisabled(enrollmentId, disabled) {
     });
 }
 
-// Наскрізна асинхронна реєстрація Web-запису у відомості деканату через чергу РПО (Web C10: held -> черга РПО -> decanate_roster -> confirmed)
+// Наскрізна асинхронна реєстрація Web-запису у відомості деканату (Web ЛР4 О4.1–О4.5:
+// POST /v1/enrollments/{id}/registrations -> 202 + Location + Retry-After -> опитування /v1/operations/{op})
 async function registerWebEnrollmentToRoster(enrollmentId = null, triggerBtn = null) {
     const targetId = enrollmentId || lastCreatedHeldEnrollmentId;
     if (!targetId) {
@@ -678,8 +727,8 @@ async function registerWebEnrollmentToRoster(enrollmentId = null, triggerBtn = n
     if (completedTerminalRegistrations.has(targetId)) {
         const prev = completedTerminalRegistrations.get(targetId);
         appendWebOpLog(
-            `[Увага] Заявка для запису ${targetId} вже завершилася в термінальному стані '${prev.status}' (requestId=${prev.requestId}).\n` +
-            `Використовується постійний ключ '${prev.ik}', тому повторне надсилання поверне збережений результат без перезапуску черги.`
+            `[Увага] Операція для запису ${targetId} вже завершилася в термінальному стані '${prev.status}' (operationId=${prev.operationId || prev.requestId}).\n` +
+            `Використовується постійний ключ '${prev.ik}', тому повторне надсилання не створює дублікат.`
         );
         return;
     }
@@ -698,68 +747,92 @@ async function registerWebEnrollmentToRoster(enrollmentId = null, triggerBtn = n
     }
 
     try {
-        const ik = `ik-reg-${targetId}`;
-        let requestId = null;
+        let ik = `ik-reg-${targetId}`;
+        let operationId = null;
+        let pollUrl = null;
+        let retryAfterSec = 1.5;
+        let isLegacyQueue = false;
 
         if (pendingRegistrations.has(targetId)) {
             const pending = pendingRegistrations.get(targetId);
-            requestId = pending.requestId;
-            appendWebOpLog(`[Відновлення/Повтор] Перевірка існуючої заявки ${requestId} для запису ${targetId}...`);
+            operationId = pending.operationId || pending.requestId;
+            ik = pending.ik || ik;
+            pollUrl = pending.operationLocation || `/v1/operations/${operationId}`;
+            retryAfterSec = pending.retryAfterSec || 1.5;
+            isLegacyQueue = Boolean(pending.isLegacyQueue);
+            updateWebAsyncOpBadge(pending.lastStatus || 'pending', `Операція ${String(operationId).slice(0, 8)}...: ${pending.lastStatus || 'pending'}`);
+            appendWebOpLog(`[Відновлення/Повтор] Перевірка існуючої операції ${operationId} (${pollUrl}) для запису ${targetId}...`);
         } else {
             appendWebOpLog(`[1/3] Реєстрація Web-запису ${targetId} у відомості деканату (POST /v1/enrollments/${targetId}/registrations)...`);
-            const headers = getWebAuthHeaders();
-            headers['Idempotency-Key'] = ik;
+            const postHeaders = getWebAuthHeaders();
+            postHeaders['Idempotency-Key'] = ik;
 
-            const res = await fetch(`${getApiBase()}/v1/enrollments/${targetId}/registrations`, {
+            // Мережеві повтори при збоях використовують ТОЙ САМИЙ Idempotency-Key (О4.5)
+            const res = await fetchWithIdempotentRetry(`${getApiBase()}/v1/enrollments/${targetId}/registrations`, {
                 method: 'POST',
-                headers
-            });
+                headers: postHeaders,
+                body: JSON.stringify({})
+            }, 2);
 
             const rawBody = await res.json().catch(() => ({}));
             if (res.status !== 202) {
-                appendWebOpLog(`[HTTP ${res.status}] Помилка взяття в чергу: ${rawBody.detail || rawBody.title || 'Помилка'}`);
+                appendWebOpLog(`[HTTP ${res.status}] Помилка запуску реєстрації: ${rawBody.detail || rawBody.title || 'Помилка'}`);
                 await refreshAll();
                 return;
             }
 
-            requestId = rawBody.id;
-            if (!requestId) {
-                appendWebOpLog(`[HTTP 202 Accepted] Помилка: відповідь сервера не містить обов'язкового поля 'id' (requestId). Опитування неможливе.`);
+            operationId = rawBody.id;
+            if (!operationId) {
+                appendWebOpLog(`[HTTP 202 Accepted] Помилка: відповідь сервера не містить поля 'id'. Опитування неможливе.`);
                 await refreshAll();
                 return;
             }
 
+            const locHeader = res.headers.get('Location');
+            retryAfterSec = parseRetryAfterSeconds(res.headers.get('Retry-After'), 1.5);
+            pollUrl = locHeader || `/v1/operations/${operationId}`;
+            isLegacyQueue = pollUrl.includes('/enrollment-requests/');
+
+            const initialState = rawBody.status || 'pending';
             pendingRegistrations.set(targetId, {
-                requestId,
+                operationId,
+                requestId: operationId,
+                operationLocation: pollUrl,
+                retryAfterSec,
+                lastStatus: initialState,
+                isLegacyQueue,
                 ik,
                 timestamp: Date.now()
             });
             savePendingRegistrationsToStorage();
 
-            const loc = res.headers.get('Location') || `/v1/enrollment-requests/${requestId}`;
-            appendWebOpLog(`[2/3 202 Accepted] Заявку розміщено в черзі РПО: requestId=${requestId}, Location=${loc}.\n  Очікуємо обробку воркером та внесення до decanate_roster...`);
+            updateWebAsyncOpBadge(initialState, `Операція ${operationId.slice(0, 8)}...: ${initialState}`);
+            appendWebOpLog(
+                `[2/3 202 Accepted] Операцію запущено: id=${operationId}, status="${initialState}", Location="${pollUrl}", Retry-After=${retryAfterSec}s.\n` +
+                `  Виконується опитування стану з дотриманням Retry-After (Outbox -> Kafka -> worker -> external-sim)...`
+            );
         }
 
-        // Опитування стану через GET /v1/enrollment-requests/{requestId}
-        let isDone = false;
+        let isTerminal = false;
         let pollBody = null;
+        let lastLoggedState = null;
         let transientErrorCount = 0;
         const startTime = Date.now();
 
-        while (!isDone && (Date.now() - startTime < 30000)) {
-            await new Promise(r => setTimeout(r, 200));
+        while (!isTerminal && (Date.now() - startTime < 45000)) {
+            await new Promise(r => setTimeout(r, Math.max(400, Math.round(retryAfterSec * 1000))));
 
             let pollRes;
             try {
-                pollRes = await fetch(`${getApiBase()}/v1/enrollment-requests/${requestId}`, {
+                pollRes = await fetch(`${getApiBase()}${pollUrl}`, {
                     headers: getWebAuthHeaders()
                 });
             } catch (netErr) {
                 transientErrorCount++;
                 if (transientErrorCount > 5) {
                     appendWebOpLog(
-                        `Помилка мережі при опитуванні черги: ${netErr.message}.\n` +
-                        `Заявка ${requestId} зберігається як pending. Ви можете повторити перевірку.`
+                        `Помилка мережі при опитуванні ${pollUrl}: ${netErr.message}.\n` +
+                        `Операція ${operationId} зберігається активною для повторної перевірки.`
                     );
                     savePendingRegistrationsToStorage();
                     await refreshAll();
@@ -769,36 +842,24 @@ async function registerWebEnrollmentToRoster(enrollmentId = null, triggerBtn = n
             }
 
             if (!pollRes.ok) {
-                // Тимчасові помилки (429, 502, 503, 504) дозволяють повторне опитування з урахуванням Retry-After
                 if (pollRes.status === 429 || pollRes.status === 502 || pollRes.status === 503 || pollRes.status === 504) {
                     transientErrorCount++;
                     if (transientErrorCount > 5) {
                         appendWebOpLog(
-                            `Перевищено ліміт тимчасових помилок шлюзу (HTTP ${pollRes.status}).\n` +
-                            `Заявка ${requestId} зберігається як pending. Ви можете натиснути 'Перевірити' повторно.`
+                            `Перевищено ліміт тимчасових помилок шлюзу (HTTP ${pollRes.status}). Операція ${operationId} зберігається активною.`
                         );
                         savePendingRegistrationsToStorage();
                         await refreshAll();
                         return;
                     }
-
-                    const retryAfterHeader = pollRes.headers.get('Retry-After');
-                    let backoffMs = 200;
-                    if (retryAfterHeader) {
-                        const parsedSec = parseFloat(retryAfterHeader);
-                        if (!isNaN(parsedSec) && parsedSec > 0) {
-                            backoffMs = Math.min(parsedSec * 1000, 5000);
-                        }
-                    }
-                    await new Promise(r => setTimeout(r, backoffMs));
+                    retryAfterSec = parseRetryAfterSeconds(pollRes.headers.get('Retry-After'), Math.min(4, retryAfterSec * 1.5));
                     continue;
                 }
 
-                // Помилка сервера при читанні стану черги (404, 400, 401/403, 500 тощо) не означає зупинки воркера!
                 const errBody = await pollRes.json().catch(() => ({}));
                 appendWebOpLog(
-                    `Помилка опитування черги (HTTP ${pollRes.status}): ${errBody.detail || errBody.title || pollRes.statusText}.\n` +
-                    `Заявка ${requestId} зберігається як pending для безпеки. Ви можете повторити перевірку.`
+                    `Помилка опитування ${pollUrl} (HTTP ${pollRes.status}): ${errBody.detail || errBody.title || pollRes.statusText}.\n` +
+                    `Операція ${operationId} залишається збереженою для безпеки.`
                 );
                 savePendingRegistrationsToStorage();
                 await refreshAll();
@@ -806,83 +867,96 @@ async function registerWebEnrollmentToRoster(enrollmentId = null, triggerBtn = n
             }
 
             transientErrorCount = 0;
+            const currentRetry = pollRes.headers.get('Retry-After');
+            if (currentRetry !== null) {
+                retryAfterSec = parseRetryAfterSeconds(currentRetry, retryAfterSec);
+            }
+
             const currentBody = await pollRes.json().catch(() => null);
             if (!currentBody) continue;
 
             pollBody = currentBody;
-            if (pollBody.status === 'done' || pollBody.status === 'rejected' || pollBody.status === 'failed') {
-                isDone = true;
-                appendWebOpLog(`  Статус заявки в черзі РПО: status="${pollBody.status}", recorded_in_roster=${pollBody.recorded_in_roster}.`);
+            const st = pollBody.status;
+            updateWebAsyncOpBadge(st, `Операція ${String(operationId).slice(0, 8)}...: ${st} (v${pollBody.version || 1})`);
+
+            if (st !== lastLoggedState) {
+                lastLoggedState = st;
+                appendWebOpLog(`  [Polling ${pollUrl}] status="${st}", version=${pollBody.version ?? '—'}, Retry-After=${currentRetry ?? '—'}`);
+            }
+
+            const pendingEntry = pendingRegistrations.get(targetId);
+            if (pendingEntry) {
+                pendingEntry.lastStatus = st;
+                pendingEntry.retryAfterSec = retryAfterSec;
+                savePendingRegistrationsToStorage();
+            }
+
+            if (st === 'succeeded' || st === 'failed' || st === 'done' || st === 'rejected') {
+                isTerminal = true;
                 break;
             }
         }
 
-        if (!isDone) {
+        if (!isTerminal) {
             appendWebOpLog(
-                `Реєстрація для ${targetId} ще обробляється у черзі РПО. Час очікування у клієнті вичерпано (30 с).\n` +
-                `Запис залишається заблокованим (pending), оскільки обробка воркером триває. Ви можете перевірити статус повторно.`
+                `Реєстрація для ${targetId} ще виконується (timeout 45 с). Операція ${operationId} зберігається для повторної перевірки.`
             );
             savePendingRegistrationsToStorage();
             await refreshAll();
             return;
         }
 
-        if (pollBody.status !== 'done' ||
-            pollBody.recorded_in_roster !== true) {
+        const opSucceeded = (pollBody.status === 'succeeded' || (pollBody.status === 'done' && pollBody.recorded_in_roster === true));
+        if (!opSucceeded) {
+            const failureReason = pollBody.reason || pollBody.error || pollBody.result?.reason || 'Відмова зовнішньої системи деканату';
             pendingRegistrations.delete(targetId);
             savePendingRegistrationsToStorage();
             completedTerminalRegistrations.set(targetId, {
                 status: pollBody.status,
-                requestId,
-                recorded_in_roster: pollBody.recorded_in_roster,
+                operationId,
+                requestId: operationId,
+                reason: failureReason,
                 ik
             });
 
+            updateWebAsyncOpBadge('failed', `Операція ${String(operationId).slice(0, 8)}...: failed (${failureReason})`);
             appendWebOpLog(
-                `Помилка реєстрації: status=${pollBody.status}, ` +
-                `recorded_in_roster=${pollBody.recorded_in_roster}.\n` +
-                `Заявку ${requestId} завершено в термінальному стані (${pollBody.status}). Вона зафіксована з постійним ключем '${ik}', тому повторне надсилання поверне цей самий результат без перезапуску.`
+                `[3/3 Відмова] Операція ${operationId} завершилась у стані '${pollBody.status}' (v${pollBody.version || 1}). Причина: ${failureReason}.`
             );
             await refreshAll();
             return;
         }
 
-        // Отримуємо оновлений Web-запис
         const webEnrRes = await fetch(`${getApiBase()}/v1/enrollments/${targetId}`, {
             headers: getWebAuthHeaders()
         });
         if (!webEnrRes.ok) {
             const errWeb = await webEnrRes.json().catch(() => ({}));
             appendWebOpLog(
-                `DPC підтвердив запис у відомість, але виникла помилка отримання Web-запису (HTTP ${webEnrRes.status}): ${errWeb.detail || errWeb.title || 'Помилка'}.\n` +
-                `Заявка залишається збереженою, натисніть повторно для перевірки стану Web-запису.`
+                `Операцію ${operationId} виконано, але не вдалося перечитати запис (HTTP ${webEnrRes.status}): ${errWeb.detail || errWeb.title || 'Помилка'}.`
             );
             await refreshAll();
             return;
         }
 
         const webEnr = await webEnrRes.json();
-        if (webEnr.status !== 'confirmed') {
-            appendWebOpLog(
-                `Помилка: DPC завершив обробку, але очікувався статус Web-запису confirmed, отримано '${webEnr.status}'.\n` +
-                `Заявка залишається збереженою для повторної перевірки стану.`
-            );
-            await refreshAll();
-            return;
-        }
-
-        // Тільки після успішної перевірки webEnr.status === 'confirmed':
         pendingRegistrations.delete(targetId);
         savePendingRegistrationsToStorage();
 
         completedTerminalRegistrations.set(targetId, {
-            status: 'done',
-            requestId,
-            recorded_in_roster: true,
+            status: 'succeeded',
+            operationId,
+            requestId: operationId,
+            effect_id: pollBody.result?.effect_id || null,
             ik
         });
 
-        appendWebOpLog(`[3/3 Успіх] Наскрізний сценарій завершено! Web-запис ${targetId} підтверджено у відомості деканату.\n  Статус="${webEnr.status}", версія=${webEnr.version}.`);
+        const effectLabel = pollBody.result?.effect_id ? `, effect_id=${pollBody.result.effect_id}` : '';
+        updateWebAsyncOpBadge('succeeded', `Операція ${String(operationId).slice(0, 8)}...: succeeded${effectLabel}`);
+        appendWebOpLog(
+            `[3/3 Успіх] Операцію ${operationId} завершено (status="succeeded", v${pollBody.version || 2}${effectLabel})!\n` +
+            `  Web-запис ${targetId} підтверджено у відомості: status="${webEnr.status}", version=${webEnr.version}.`
+        );
 
         if (btnReg && isTargetTopBtn) {
             btnReg.style.display = 'none';
@@ -905,8 +979,6 @@ async function registerWebEnrollmentToRoster(enrollmentId = null, triggerBtn = n
                 btnReg.disabled = false;
             }
         } else {
-            // Розблоковуємо виключно кнопку повторної перевірки, незалежно від triggerBtn,
-            // але залишаємо заблокованими «Підтвердити» та «Скасувати».
             const rows = document.querySelectorAll(`tr[data-enrollment-id="${targetId}"]`);
             rows.forEach(tr => {
                 tr.querySelectorAll('button').forEach(btn => {
@@ -1474,6 +1546,191 @@ async function runWebLab3Scenario() {
     }
 }
 
+// Web ЛР4 (О4.1–О4.5): Відтворюваний сценарій асинхронної операції (202 + Location + Retry-After -> Polling -> CORS)
+let isWebLab4ScenarioRunning = false;
+
+async function runWebLab4Scenario() {
+    if (isWebLab4ScenarioRunning) {
+        appendWebOpLog('[Web ЛР4] Сценарій уже виконується, зачекайте завершення.');
+        return;
+    }
+    isWebLab4ScenarioRunning = true;
+    appendWebOpLog('=== Старт сценарію Web ЛР4 (О4.1–О4.5): Async Operation + Location + Retry-After + Polling ===');
+
+    const prevUsername = currentWebUser?.username || 'student-1';
+    const testUser = 'student-web-o21-500';
+    const testGroup = 'DISC-SEC-03';
+    const checks = [];
+    const recordCheck = (step, ok, detail) => {
+        checks.push({ step, ok: Boolean(ok), detail });
+        if (!ok) {
+            appendWebOpLog(`[ПОМИЛКА | ${step}] ${detail}`);
+        }
+    };
+
+    let createdEnrollmentId = null;
+    let operationId = null;
+    let terminalStatus = null;
+    let testToken = '';
+
+    try {
+        const loginRes = await loginWebUser(testUser, getDemoPasswordForLogin(testUser), { silent: true, skipRefresh: true });
+        testToken = loginRes.body?.access_token || '';
+        recordCheck('Крок 1 (вхід тестового студента)', loginRes.status === 200 && Boolean(testToken), `status=${loginRes.status}`);
+
+        // Очищення можливих попередніх held-записів виділеного тестового студента в групі сценарію
+        if (testToken) {
+            const listRes = await fetch(`${getApiBase()}/v1/enrollments?limit=50`, {
+                headers: getWebAuthHeaders(null, testToken)
+            });
+            if (listRes.ok) {
+                const listBody = await listRes.json().catch(() => ({}));
+                for (const item of listBody.items || []) {
+                    if (item.status === 'held' && item.group_id === testGroup) {
+                        await fetch(`${getApiBase()}/v1/enrollments/${item.id}/cancel`, {
+                            method: 'POST',
+                            headers: getWebAuthHeaders(null, testToken)
+                        }).catch(() => null);
+                    }
+                }
+            }
+        }
+
+        // Якщо студент уже мав confirmed на testGroup — перемикаємося на резервну групу DISC-DB-01
+        let activeGroup = testGroup;
+        const cHeaders1 = getWebAuthHeaders(null, testToken);
+        cHeaders1['Idempotency-Key'] = generateWebIdempotencyKey();
+        let createRes = await fetch(`${getApiBase()}/v1/enrollments`, {
+            method: 'POST',
+            headers: cHeaders1,
+            body: JSON.stringify({ group_id: activeGroup })
+        });
+        if (createRes.status === 409) {
+            activeGroup = 'DISC-DB-01';
+            const cHeaders2 = getWebAuthHeaders(null, testToken);
+            cHeaders2['Idempotency-Key'] = generateWebIdempotencyKey();
+            createRes = await fetch(`${getApiBase()}/v1/enrollments`, {
+                method: 'POST',
+                headers: cHeaders2,
+                body: JSON.stringify({ group_id: activeGroup })
+            });
+        }
+        const createBody = await createRes.json().catch(() => ({}));
+        createdEnrollmentId = createRes.status === 201 ? createBody.id : null;
+        recordCheck('Крок 2 (створення held запису 201)', createRes.status === 201 && Boolean(createdEnrollmentId), `status=${createRes.status}, group=${activeGroup}`);
+
+        if (createdEnrollmentId) {
+            const stableIk = generateWebIdempotencyKey();
+            const rHeaders1 = getWebAuthHeaders(null, testToken);
+            rHeaders1['Idempotency-Key'] = stableIk;
+            const regRes = await fetchWithIdempotentRetry(`${getApiBase()}/v1/enrollments/${createdEnrollmentId}/registrations`, {
+                method: 'POST',
+                headers: rHeaders1,
+                body: JSON.stringify({})
+            }, 2);
+            const regBody = await regRes.json().catch(() => ({}));
+            const locHeader = regRes.headers.get('Location');
+            const retryHeader = regRes.headers.get('Retry-After');
+            operationId = regBody?.id || null;
+
+            appendWebOpLog(`[О4.1/О4.5] POST /registrations -> HTTP ${regRes.status}, id=${operationId}, Location="${locHeader}", Retry-After="${retryHeader}"`);
+            recordCheck(
+                'Крок 3 (202 + Location + Retry-After через CORS)',
+                regRes.status === 202 && Boolean(operationId) && Boolean(locHeader) && locHeader.startsWith('/v1/operations/') && retryHeader !== null,
+                `status=${regRes.status}, Location=${locHeader}, Retry-After=${retryHeader}`
+            );
+
+            // Повтор POST з тим самим Idempotency-Key повертає ту саму операцію без дубліката
+            const rHeaders2 = getWebAuthHeaders(null, testToken);
+            rHeaders2['Idempotency-Key'] = stableIk;
+            const repeatRes = await fetch(`${getApiBase()}/v1/enrollments/${createdEnrollmentId}/registrations`, {
+                method: 'POST',
+                headers: rHeaders2,
+                body: JSON.stringify({})
+            });
+            const repeatBody = await repeatRes.json().catch(() => ({}));
+            recordCheck(
+                'Крок 4 (ідемпотентний повтор операції 202)',
+                repeatRes.status === 202 && repeatBody?.id === operationId,
+                `repeatStatus=${repeatRes.status}, repeatId=${repeatBody?.id}`
+            );
+
+            // Перевірка захисту власності: чужий студент отримує 404 на GET /v1/operations/{op}
+            const loginOther = await loginWebUser('student-3', getDemoPasswordForLogin('student-3'), { silent: true, skipRefresh: true });
+            const otherToken = loginOther.body?.access_token || '';
+            const foreignRes = await fetch(`${getApiBase()}${locHeader}`, {
+                headers: getWebAuthHeaders(null, otherToken)
+            });
+            recordCheck('Крок 5 (чужа операція -> 404)', foreignRes.status === 404, `status=${foreignRes.status}`);
+
+            // Polling операції до термінального стану з дотриманням Retry-After
+            let retrySec = parseRetryAfterSeconds(retryHeader, 1.5);
+            const deadline = Date.now() + 45000;
+            let lastOpBody = regBody;
+            updateWebAsyncOpBadge(regBody.status, `Операція ${operationId.slice(0, 8)}...: ${regBody.status}`);
+
+            while (Date.now() < deadline) {
+                await new Promise(r => setTimeout(r, Math.max(400, Math.round(retrySec * 1000))));
+                const pollRes = await fetch(`${getApiBase()}${locHeader}`, {
+                    headers: getWebAuthHeaders(null, testToken)
+                });
+                const nextRetry = pollRes.headers.get('Retry-After');
+                if (nextRetry !== null) retrySec = parseRetryAfterSeconds(nextRetry, retrySec);
+
+                if (pollRes.ok) {
+                    lastOpBody = await pollRes.json().catch(() => lastOpBody);
+                    updateWebAsyncOpBadge(lastOpBody.status, `Операція ${operationId.slice(0, 8)}...: ${lastOpBody.status}`);
+                    appendWebOpLog(`  [О4.5 Polling] status="${lastOpBody.status}", version=${lastOpBody.version}`);
+                    if (lastOpBody.status === 'succeeded' || lastOpBody.status === 'failed') {
+                        terminalStatus = lastOpBody.status;
+                        break;
+                    }
+                }
+            }
+
+            recordCheck(
+                'Крок 6 (досягнення succeeded або failed та зупинка polling)',
+                terminalStatus === 'succeeded' || terminalStatus === 'failed',
+                `terminalStatus=${terminalStatus}, reason=${lastOpBody?.reason || '—'}`
+            );
+
+            const enrAfter = await fetch(`${getApiBase()}/v1/enrollments/${createdEnrollmentId}`, {
+                headers: getWebAuthHeaders(null, testToken)
+            });
+            const enrAfterBody = await enrAfter.json().catch(() => ({}));
+            const expectedEnrStatus = terminalStatus === 'succeeded' ? 'confirmed' : 'held';
+            recordCheck(
+                'Крок 7 (узгодження стану enrollment)',
+                enrAfter.status === 200 && enrAfterBody?.status === expectedEnrStatus,
+                `enrollment.status=${enrAfterBody?.status} (очікувався ${expectedEnrStatus})`
+            );
+        }
+    } catch (err) {
+        recordCheck('Виняток під час сценарію', false, err?.message || String(err));
+    } finally {
+        if (createdEnrollmentId && terminalStatus !== 'succeeded' && testToken) {
+            await fetch(`${getApiBase()}/v1/enrollments/${createdEnrollmentId}/cancel`, {
+                method: 'POST',
+                headers: getWebAuthHeaders(null, testToken)
+            }).catch(() => null);
+        }
+
+        const restoreUser = ['student-1', 'student-2', 'student-3', 'staff-1', 'deanery'].includes(prevUsername)
+            ? prevUsername
+            : 'student-1';
+        await loginWebUser(restoreUser, getDemoPasswordForLogin(restoreUser), { silent: true }).catch(() => null);
+
+        const failedChecks = checks.filter(c => !c.ok);
+        if (failedChecks.length === 0 && checks.length === 7) {
+            appendWebOpLog(`=== Сценарій Web ЛР4 УСПІШНО ЗАВЕРШЕНО (7/7 перевірок, фінал='${terminalStatus}'), сесію ${restoreUser} відновлено ===`);
+        } else {
+            const summary = failedChecks.map(c => `${c.step}: ${c.detail}`).join('; ');
+            appendWebOpLog(`=== Сценарій Web ЛР4 ЗАВЕРШЕНО З ПОМИЛКАМИ (${checks.length - failedChecks.length}/7): ${summary} ===`);
+        }
+        isWebLab4ScenarioRunning = false;
+    }
+}
+
 // ============================================================================
 // ЧАСТИНА Б: ФУНКЦІЇ КЛІЄНТА КУРСУ «РОЗПОДІЛЕНІ ТА ПАРАЛЕЛЬНІ ОБЧИСЛЕННЯ» (О1.1–О1.5, Д1.1–Д1.4)
 // ============================================================================
@@ -1832,6 +2089,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     document.getElementById('btnWebMe')?.addEventListener('click', () => loadWebMe());
     document.getElementById('btnWebLogout')?.addEventListener('click', () => logoutWebUser());
     document.getElementById('btnRunWebLab3Scenario')?.addEventListener('click', () => runWebLab3Scenario());
+    document.getElementById('btnRunWebLab4Scenario')?.addEventListener('click', () => runWebLab4Scenario());
     document.getElementById('webUserSelect')?.addEventListener('change', (e) => {
         const login = e.target.value;
         const loginInput = document.getElementById('webLoginInput');
