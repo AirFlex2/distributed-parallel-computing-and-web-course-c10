@@ -47,7 +47,7 @@ builder.Services.AddCors(options =>
 {
     options.AddDefaultPolicy(policy =>
         policy.WithOrigins(serviceOptions.AllowedOrigins)
-              .WithHeaders("Content-Type", "Authorization", "Idempotency-Key", "X-Request-ID", "If-Match", "traceparent")
+              .WithHeaders("Content-Type", "Authorization", "Idempotency-Key", "X-Request-ID", "If-Match", "traceparent", "X-User-Id")
               .WithMethods("GET", "POST", "PATCH", "OPTIONS")
               .WithExposedHeaders("X-Request-ID", "X-Instance-Id", "X-Trace-Id", "Location", "Retry-After", "ETag"));
 });
