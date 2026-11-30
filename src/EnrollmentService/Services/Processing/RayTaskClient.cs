@@ -14,11 +14,12 @@ public interface IRayTaskClient
 }
 
 /// <summary>
-/// Клієнт диспетчеризації задач у Ray (РПО ЛР3: О3.1, О3.4).
-/// Якщо задано RAY_DISPATCHER_URL, передає задачу на HTTP-диспетчер Ray-кластера (ray-head),
+/// Клієнт диспетчеризації задач РПО (РПО ЛР3: О3.1, О3.4).
+/// Режим задається змінною DPC_EXECUTION_BACKEND=local|ray (за замовчуванням "ray").
+/// У режимі "ray" за наявності RAY_DISPATCHER_URL задача передається на HTTP-диспетчер Ray-кластера (ray-head),
 /// де її виконує @ray.remote воркер з автоматичним повтором (max_retries).
-/// Якщо RAY_DISPATCHER_URL порожній (автономні тести xUnit без зовнішнього Ray), використовує
-/// in-process виконавець із тією ж моделлю ретраїв та Result Receiver (RayEffectReceiverService).
+/// У режимі "local" або коли RAY_DISPATCHER_URL порожній (автономні тести xUnit без зовнішнього Ray) використовується
+/// локальний in-process виконавець із тією ж моделлю ретраїв та Result Receiver (RayEffectReceiverService).
 /// </summary>
 public sealed class RayTaskClient : IRayTaskClient
 {
@@ -46,6 +47,11 @@ public sealed class RayTaskClient : IRayTaskClient
         bool isUnsafe,
         CancellationToken cancellationToken = default)
     {
+        if (string.Equals(_options.DpcExecutionBackend, "local", StringComparison.OrdinalIgnoreCase))
+        {
+            return await ExecuteInProcessWithRetryAsync(item, isUnsafe, cancellationToken);
+        }
+
         if (!string.IsNullOrWhiteSpace(_options.RayDispatcherUrl))
         {
             return await ExecuteViaRayClusterAsync(item, isUnsafe, cancellationToken);

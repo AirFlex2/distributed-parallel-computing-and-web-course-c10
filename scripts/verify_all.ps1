@@ -1288,46 +1288,95 @@ try {
 
     $null = Invoke-RestMethod -Uri "$BaseUrl/v1/admin/reset?unsafeMode=false" -Method Post -Headers $Headers
 
-    # 11.1 Web О2.1: Пряме конкурентне надсилання 45 запитів одночасно на app-a (8001) та app-b (8002) у групу на 25 місць
+    # 11.1 Web О2.1: Конкурентне надсилання 500 запитів за першу хвилину з розподілом між app-a (8001) та app-b (8002) у групу на 25 місць
     $concGroupId = "22222222-2222-2222-2222-222222222209"
-    $concTotal = 45
+    $concTotal = 500
     $concSeats = 25
-    Write-Info "Крок 11.1 (Web О2.1): Отримання токенів Web-автентифікації та надсилання $concTotal одночасних POST /v1/enrollments на app-a (:8001) та app-b (:8002)..."
+    $studentPwdO21 = if (![string]::IsNullOrWhiteSpace($env:DEMO_STUDENT_PASSWORD)) { $env:DEMO_STUDENT_PASSWORD } else { "StudentPass2026!" }
+    Write-Info "Крок 11.1 (Web О2.1): Отримання токенів Web-автентифікації для $concTotal студентів та конкурентне надсилання $concTotal POST /v1/enrollments на app-a (:8001) і app-b (:8002)..."
 
-    $concTokens = @{}
-    for ($cIdx = 1; $cIdx -le $concTotal; $cIdx++) {
-        $stConc = "student-web-conc-$("{0:D2}" -f $cIdx)"
-        $concTokens[$stConc] = Get-WebToken $stConc
-    }
+    $concHandler = [System.Net.Http.SocketsHttpHandler]::new()
+    $concHandler.MaxConnectionsPerServer = 512
+    $webConcClient = [System.Net.Http.HttpClient]::new($concHandler)
+    $webConcClient.Timeout = [TimeSpan]::FromSeconds(60)
 
-    $webConcClient = [System.Net.Http.HttpClient]::new()
-    $webConcClient.Timeout = [TimeSpan]::FromSeconds(15)
-    $concTasks = [System.Collections.Generic.List[System.Threading.Tasks.Task[System.Net.Http.HttpResponseMessage]]]::new()
-    for ($cIdx = 1; $cIdx -le $concTotal; $cIdx++) {
-        $stConc = "student-web-conc-$("{0:D2}" -f $cIdx)"
-        $targetPort = if ($cIdx % 2 -eq 1) { 8001 } else { 8002 }
-        $reqMsg = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, "http://localhost:$targetPort/v1/enrollments")
-        $reqMsg.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new("Bearer", $concTokens[$stConc])
-        $reqMsg.Headers.Add("Idempotency-Key", "idem-conc-o21-$stConc")
-        $reqMsg.Content = [System.Net.Http.StringContent]::new("{`"group_id`":`"$concGroupId`"}", [System.Text.Encoding]::UTF8, "application/json")
-        $concTasks.Add($webConcClient.SendAsync($reqMsg))
-    }
-    [System.Threading.Tasks.Task]::WaitAll($concTasks.ToArray())
-    $webConcClient.Dispose()
+    try {
+        $concTokens = @{}
+        $loginBatchSize = 25
+        for ($batchStart = 1; $batchStart -le $concTotal; $batchStart += $loginBatchSize) {
+            $batchEnd = [Math]::Min($concTotal, $batchStart + $loginBatchSize - 1)
+            $loginTasks = [System.Collections.Generic.List[object]]::new()
+            for ($cIdx = $batchStart; $cIdx -le $batchEnd; $cIdx++) {
+                $stConc = "student-web-o21-$("{0:D3}" -f $cIdx)"
+                $targetPort = if ($cIdx % 2 -eq 1) { 8001 } else { 8002 }
+                $loginPayload = @{ login = $stConc; password = $studentPwdO21 } | ConvertTo-Json -Compress
+                $loginMsg = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, "http://localhost:$targetPort/v1/auth/login")
+                $loginMsg.Content = [System.Net.Http.StringContent]::new($loginPayload, [System.Text.Encoding]::UTF8, "application/json")
+                $loginTasks.Add([PSCustomObject]@{
+                    Student = $stConc
+                    Task    = $webConcClient.SendAsync($loginMsg)
+                })
+            }
+            $rawLoginTasks = [System.Threading.Tasks.Task[]]($loginTasks | ForEach-Object { $_.Task })
+            [System.Threading.Tasks.Task]::WaitAll($rawLoginTasks)
+            foreach ($lt in $loginTasks) {
+                $loginResp = $lt.Task.Result
+                $loginBodyStr = $loginResp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                $loginResp.Dispose()
+                if ([int]$loginResp.StatusCode -ne 200) {
+                    throw "Помилка входу для $($lt.Student): HTTP $([int]$loginResp.StatusCode) - $loginBodyStr"
+                }
+                $loginObj = $loginBodyStr | ConvertFrom-Json
+                $concTokens[$lt.Student] = [string]$loginObj.access_token
+            }
+        }
 
-    $conc201 = 0
-    $conc409 = 0
-    foreach ($ct in $concTasks) {
-        $code = [int]$ct.Result.StatusCode
-        if ($code -eq 201) { $conc201++ }
-        elseif ($code -eq 409) { $conc409++ }
+        $concSw = [System.Diagnostics.Stopwatch]::StartNew()
+        $concTasks = [System.Collections.Generic.List[object]]::new()
+        for ($cIdx = 1; $cIdx -le $concTotal; $cIdx++) {
+            $stConc = "student-web-o21-$("{0:D3}" -f $cIdx)"
+            $targetPort = if ($cIdx % 2 -eq 1) { 8001 } else { 8002 }
+            $reqMsg = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, "http://localhost:$targetPort/v1/enrollments")
+            $reqMsg.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new("Bearer", $concTokens[$stConc])
+            $reqMsg.Headers.Add("Idempotency-Key", "idem-conc-o21-$stConc")
+            $reqMsg.Content = [System.Net.Http.StringContent]::new("{`"group_id`":`"$concGroupId`"}", [System.Text.Encoding]::UTF8, "application/json")
+            $concTasks.Add([PSCustomObject]@{
+                Port = $targetPort
+                Task = $webConcClient.SendAsync($reqMsg)
+            })
+        }
+        $rawConcTasks = [System.Threading.Tasks.Task[]]($concTasks | ForEach-Object { $_.Task })
+        [System.Threading.Tasks.Task]::WaitAll($rawConcTasks)
+        $concSw.Stop()
+        $concElapsedSec = [Math]::Round($concSw.Elapsed.TotalSeconds, 3)
+
+        $conc201 = 0
+        $conc409 = 0
+        $concOther = 0
+        $conc201A = 0
+        $conc201B = 0
+        foreach ($ct in $concTasks) {
+            $resp = $ct.Task.Result
+            $code = [int]$resp.StatusCode
+            $resp.Dispose()
+            if ($code -eq 201) {
+                $conc201++
+                if ($ct.Port -eq 8001) { $conc201A++ } else { $conc201B++ }
+            } elseif ($code -eq 409) {
+                $conc409++
+            } else {
+                $concOther++
+            }
+        }
+    } finally {
+        $webConcClient.Dispose()
     }
 
     $concGroupState = Invoke-RestMethod -Uri "$BaseUrl/v1/group-seats/$concGroupId" -Method Get -Headers $Headers
-    if ($conc201 -eq $concSeats -and $conc409 -eq ($concTotal - $concSeats) -and $concGroupState.taken -eq $concSeats -and $concGroupState.free_seats -eq 0 -and $concGroupState.invariant_holds -eq $true) {
-        Write-Pass "Web О2.1: Із $concTotal одночасних запитів на app-a (:8001) та app-b (:8002) рівно $conc201 отримали 201 Created, $conc409 отримали 409 Conflict (available=0, taken=$($concGroupState.taken)/$($concGroupState.seats), invariant_holds=true)."
+    if ($conc201 -eq $concSeats -and $conc409 -eq ($concTotal - $concSeats) -and $concOther -eq 0 -and $concGroupState.taken -eq $concSeats -and $concGroupState.free_seats -eq 0 -and $concGroupState.invariant_holds -eq $true -and $concElapsedSec -lt 60.0) {
+        Write-Pass "Web О2.1: Із $concTotal конкурентних запитів за $concElapsedSec с (app-a: 250, app-b: 250; переможців app-a=$conc201A, app-b=$conc201B) рівно $conc201 отримали 201 Created, $conc409 отримали 409 Conflict, інших=$concOther (available=0, taken=$($concGroupState.taken)/$($concGroupState.seats), invariant_holds=true)."
     } else {
-        Write-Fail "Порушення Web О2.1: 201=$conc201, 409=$conc409, taken=$($concGroupState.taken), free=$($concGroupState.free_seats)"
+        Write-Fail "Порушення Web О2.1: elapsed=${concElapsedSec}s, 201=$conc201, 409=$conc409, other=$concOther, taken=$($concGroupState.taken), free=$($concGroupState.free_seats), invariant=$($concGroupState.invariant_holds)"
     }
 
     # 11.2 Web О2.2: Збережена початкова HTTP-відповідь при повторі Idempotency-Key між app-a та app-b навіть після підтвердження запису

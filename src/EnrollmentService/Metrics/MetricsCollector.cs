@@ -541,6 +541,7 @@ public sealed class MetricsCollector
                 queue_capacity = options.QueueCapacity,
                 workers = options.Workers,
                 in_flight_limit = options.InFlightLimit,
+                dpc_execution_backend = options.DpcExecutionBackend,
                 ray_dispatcher_url = options.RayDispatcherUrl,
                 unsafe_mode = options.UnsafeMode,
                 allow_test_overrides = options.AllowTestOverrides,

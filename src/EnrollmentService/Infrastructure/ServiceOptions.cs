@@ -43,6 +43,7 @@ public sealed class ServiceOptions
         get => _inFlightLimit ?? Math.Max(1, Workers);
         set => _inFlightLimit = value > 0 ? value : null;
     }
+    public string DpcExecutionBackend { get; set; } = "ray";
     public string RayDispatcherUrl { get; set; } = string.Empty;
     public int RayTaskMaxRetries { get; set; } = 3;
     public string InternalReceiverUrl { get; set; } = "http://app-a:8080/v1/internal/ray-effect-receiver";
@@ -122,6 +123,17 @@ public sealed class ServiceOptions
         else
         {
             options.InFlightLimit = Math.Max(1, options.Workers);
+        }
+
+        string? dpcBackendRaw = config["DPC_EXECUTION_BACKEND"]?.Trim().ToLowerInvariant();
+        if (!string.IsNullOrEmpty(dpcBackendRaw))
+        {
+            if (dpcBackendRaw is not ("local" or "ray"))
+            {
+                throw new InvalidOperationException(
+                    $"Некоректне значення DPC_EXECUTION_BACKEND='{config["DPC_EXECUTION_BACKEND"]}'. Допустимі значення: 'local' або 'ray'.");
+            }
+            options.DpcExecutionBackend = dpcBackendRaw;
         }
 
         if (!string.IsNullOrWhiteSpace(config["RAY_DISPATCHER_URL"]))

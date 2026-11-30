@@ -1261,77 +1261,217 @@ async function runWebProblemDetailsTests() {
 }
 
 // Web ЛР3 (О3.4): Повний 7-кроковий сценарій входу, доступу до власних/чужих об'єктів, ролі staff та виходу
+let isWebLab3ScenarioRunning = false;
+
 async function runWebLab3Scenario() {
+    if (isWebLab3ScenarioRunning) {
+        appendWebOpLog(`[Web ЛР3] Сценарій уже виконується, зачекайте завершення поточного прогону.`);
+        return;
+    }
+    isWebLab3ScenarioRunning = true;
     appendWebOpLog(`=== Старт сценарію Web ЛР3 (О3.1–О3.4): Вхід, Доступ, Ролі та Вихід ===`);
 
-    // Крок 1: Анонімний запит (та ігнорування підміни X-User-Id без токена) -> 401
-    const resAnon = await fetch(`${getApiBase()}/v1/enrollments`, {
-        method: 'GET',
-        headers: { 'X-User-Id': 'student-1', 'X-Request-ID': `web-lr3-1-${Date.now()}` }
-    });
-    appendWebOpLog(`[О3.1 Крок 1] Анонімний GET /v1/enrollments (навіть із X-User-Id) -> HTTP ${resAnon.status} (очікується 401).`);
+    const prevUsername = currentWebUser?.username || 'student-1';
+    const checks = [];
+    const recordCheck = (step, ok, detail) => {
+        checks.push({ step, ok: Boolean(ok), detail });
+        if (!ok) {
+            appendWebOpLog(`[ПОМИЛКА | ${step}] ${detail}`);
+        }
+    };
 
-    // Крок 2: Вхід студента student-1 -> токен і /v1/me
-    const login1 = await loginWebUser('student-1', getDemoPasswordForLogin('student-1'), { silent: true, skipRefresh: true });
-    const me1 = await loadWebMe(login1.body?.access_token, { silent: true });
-    const me1Profile = me1.body?.user ?? me1.body;
-    appendWebOpLog(`[О3.1 Крок 2] Вхід student-1 -> HTTP ${login1.status}, /v1/me role="${me1Profile?.role}".`);
+    let createdId = null;
+    let student1Token = '';
+    const sourceGroup = 'DISC-SEC-03';
+    const targetGroupForPatch = 'DISC-DB-01';
 
-    // Крок 3: Створення запису + список своїх записів + PATCH зміни групи (попередньо підстраховуємо вільні записи)
-    const createRes = await createWebEnrollment('DISC-SEC-03');
-    const createdId = createRes.body?.id;
-    let targetGroupForPatch = 'DISC-DB-01';
-    if (createdId) {
-        const patchHeaders = getWebAuthHeaders(null, login1.body.access_token);
-        const etag = createRes.headers?.get('ETag');
-        if (etag) patchHeaders['If-Match'] = etag;
-        const patchRes = await fetch(`${getApiBase()}/v1/enrollments/${createdId}`, {
-            method: 'PATCH',
-            headers: patchHeaders,
-            body: JSON.stringify({ group_id: targetGroupForPatch })
+    try {
+        // Крок 1: Анонімний запит (та ігнорування підміни X-User-Id без токена) -> 401
+        const resAnon = await fetch(`${getApiBase()}/v1/enrollments`, {
+            method: 'GET',
+            headers: { 'X-User-Id': 'student-1', 'X-Request-ID': `web-lr3-1-${Date.now()}` }
         });
-        appendWebOpLog(`[О3.2 Крок 3] Створено ${createdId} (HTTP ${createRes.status}) та виконано PATCH -> ${targetGroupForPatch} (HTTP ${patchRes.status}).`);
-    } else {
-        appendWebOpLog(`[О3.2 Крок 3] Запис повернув HTTP ${createRes.status}.`);
-    }
+        appendWebOpLog(`[О3.1 Крок 1] Анонімний GET /v1/enrollments (навіть із X-User-Id) -> HTTP ${resAnon.status} (очікується 401).`);
+        recordCheck('Крок 1 (401 без токена)', resAnon.status === 401, `Очікувався HTTP 401, отримано ${resAnon.status}`);
 
-    // Крок 4: Спроба студента закрити групу (staff-only) -> 403 Forbidden
-    const resStudentClose = await fetch(`${getApiBase()}/v1/groups/DISC-WEB-01/close`, {
-        method: 'POST',
-        headers: getWebAuthHeaders(null, login1.body.access_token),
-        body: JSON.stringify({ reason: 'Спроба студента' })
-    });
-    appendWebOpLog(`[О3.2 Крок 4] Спроба student-1 (role=user) викликати POST /v1/groups/.../close -> HTTP ${resStudentClose.status} (очікується 403).`);
+        // Крок 2: Вхід студента student-1 -> токен і /v1/me
+        const login1 = await loginWebUser('student-1', getDemoPasswordForLogin('student-1'), { silent: true, skipRefresh: true });
+        student1Token = login1.body?.access_token || '';
+        const me1 = await loadWebMe(student1Token, { silent: true });
+        const me1Profile = me1.body?.user ?? me1.body;
+        appendWebOpLog(`[О3.1 Крок 2] Вхід student-1 -> HTTP ${login1.status}, /v1/me HTTP ${me1.status}, role="${me1Profile?.role}".`);
+        recordCheck(
+            'Крок 2 (вхід student-1 і /v1/me)',
+            login1.status === 200 && Boolean(student1Token) && me1.status === 200 && me1Profile?.role === 'user',
+            `login=${login1.status}, me=${me1.status}, role=${me1Profile?.role}`
+        );
 
-    // Крок 5: Вхід як student-2 -> перевірка відсутності чужого запису у списку та однакового 404 на чужий і неіснуючий ID
-    const login2 = await loginWebUser('student-2', getDemoPasswordForLogin('student-2'), { silent: true, skipRefresh: true });
-    if (createdId) {
-        const resForeign = await fetch(`${getApiBase()}/v1/enrollments/${createdId}`, {
-            headers: getWebAuthHeaders(null, login2.body.access_token)
+        // Очищення попередніх незавершених held-бронювань student-1 у тестових групах сценарію перед початком Кроку 3
+        if (student1Token) {
+            const preListRes = await fetch(`${getApiBase()}/v1/enrollments?limit=50`, {
+                headers: getWebAuthHeaders(null, student1Token)
+            });
+            if (preListRes.ok) {
+                const preListBody = await preListRes.json().catch(() => ({}));
+                for (const item of preListBody.items || []) {
+                    if (item.status === 'held' && (item.group_id === sourceGroup || item.group_id === targetGroupForPatch)) {
+                        await fetch(`${getApiBase()}/v1/enrollments/${item.id}/cancel`, {
+                            method: 'POST',
+                            headers: getWebAuthHeaders(null, student1Token),
+                            body: JSON.stringify({ reason: 'Очищення перед повторним запуском сценарію Web ЛР3' })
+                        });
+                    }
+                }
+            }
+        }
+
+        // Крок 3: Створення запису + список своїх записів + PATCH зміни групи
+        const createHeaders = getWebAuthHeaders(null, student1Token);
+        createHeaders['Idempotency-Key'] = generateWebIdempotencyKey();
+        const createRes = await fetch(`${getApiBase()}/v1/enrollments`, {
+            method: 'POST',
+            headers: createHeaders,
+            body: JSON.stringify({ group_id: sourceGroup })
         });
+        const createBody = await createRes.json().catch(() => ({}));
+        createdId = createRes.status === 201 ? (createBody?.id || null) : null;
+
+        let listStatus = 0;
+        let listContainsCreated = false;
+        let patchStatus = 0;
+        if (createdId) {
+            const listRes = await fetch(`${getApiBase()}/v1/enrollments?limit=50`, {
+                headers: getWebAuthHeaders(null, student1Token)
+            });
+            listStatus = listRes.status;
+            const listBody = await listRes.json().catch(() => ({}));
+            listContainsCreated = Array.isArray(listBody.items) && listBody.items.some((x) => x.id === createdId);
+
+            const patchHeaders = getWebAuthHeaders(null, student1Token);
+            const etag = createRes.headers?.get('ETag');
+            if (etag) patchHeaders['If-Match'] = etag;
+            const patchRes = await fetch(`${getApiBase()}/v1/enrollments/${createdId}`, {
+                method: 'PATCH',
+                headers: patchHeaders,
+                body: JSON.stringify({ group_id: targetGroupForPatch })
+            });
+            patchStatus = patchRes.status;
+            appendWebOpLog(
+                `[О3.2 Крок 3] Створено ${createdId} (HTTP ${createRes.status}), список GET=${listStatus} (наявний=${listContainsCreated}) та виконано PATCH -> ${targetGroupForPatch} (HTTP ${patchStatus}).`
+            );
+        } else {
+            appendWebOpLog(
+                `[О3.2 Крок 3] Помилка створення запису: HTTP ${createRes.status} (${createBody?.error_code || createBody?.detail || 'unknown'}).`
+            );
+        }
+        recordCheck(
+            'Крок 3 (POST 201 + GET список + PATCH 200)',
+            createRes.status === 201 && Boolean(createdId) && listStatus === 200 && listContainsCreated && patchStatus === 200,
+            `create=${createRes.status}, list=${listStatus}, contains=${listContainsCreated}, patch=${patchStatus}`
+        );
+
+        // Крок 4: Спроба студента закрити групу (staff-only) -> 403 Forbidden
+        const resStudentClose = await fetch(`${getApiBase()}/v1/groups/DISC-WEB-01/close`, {
+            method: 'POST',
+            headers: getWebAuthHeaders(null, student1Token),
+            body: JSON.stringify({ reason: 'Спроба студента' })
+        });
+        appendWebOpLog(`[О3.2 Крок 4] Спроба student-1 (role=user) викликати POST /v1/groups/.../close -> HTTP ${resStudentClose.status} (очікується 403).`);
+        recordCheck('Крок 4 (403 для role=user на /close)', resStudentClose.status === 403, `Очікувався HTTP 403, отримано ${resStudentClose.status}`);
+
+        // Крок 5: Вхід як student-2 -> перевірка відсутності чужого запису у списку та однакового 404 на чужий і неіснуючий ID
+        const login2 = await loginWebUser('student-2', getDemoPasswordForLogin('student-2'), { silent: true, skipRefresh: true });
+        const student2Token = login2.body?.access_token || '';
+        const list2Res = await fetch(`${getApiBase()}/v1/enrollments?limit=50`, {
+            headers: getWebAuthHeaders(null, student2Token)
+        });
+        const list2Body = await list2Res.json().catch(() => ({}));
+        const foreignVisibleInList = createdId && Array.isArray(list2Body.items)
+            ? list2Body.items.some((x) => x.id === createdId)
+            : false;
+
+        let foreignStatus = 0;
+        if (createdId) {
+            const resForeign = await fetch(`${getApiBase()}/v1/enrollments/${createdId}`, {
+                headers: getWebAuthHeaders(null, student2Token)
+            });
+            foreignStatus = resForeign.status;
+        }
         const resMissing = await fetch(`${getApiBase()}/v1/enrollments/00000000-0000-0000-0000-000000000999`, {
-            headers: getWebAuthHeaders(null, login2.body.access_token)
+            headers: getWebAuthHeaders(null, student2Token)
         });
         appendWebOpLog(
-            `[О3.2 Крок 5] student-2 читає чужий запис (${resForeign.status}) vs неіснуючий (${resMissing.status}) — однаково 404.`
+            `[О3.2 Крок 5] student-2: список HTTP ${list2Res.status} (чужий видимий=${foreignVisibleInList}), чужий запис: HTTP ${foreignStatus} vs неіснуючий: HTTP ${resMissing.status}.`
         );
+        recordCheck(
+            'Крок 5 (404-паритет та ізоляція списку student-2)',
+            login2.status === 200 && Boolean(createdId) && list2Res.status === 200 && !foreignVisibleInList && foreignStatus === 404 && resMissing.status === 404,
+            `login2=${login2.status}, list2=${list2Res.status}, visible=${foreignVisibleInList}, foreign=${foreignStatus}, missing=${resMissing.status}`
+        );
+
+        // Крок 6: Вхід персоналу staff-1 (role=staff) -> перевірка /v1/me
+        const loginStaff = await loginWebUser('staff-1', getDemoPasswordForLogin('staff-1'), { silent: true, skipRefresh: true });
+        const staffToken = loginStaff.body?.access_token || '';
+        const meStaff = await loadWebMe(staffToken, { silent: true });
+        const staffRole = (meStaff.body?.user ?? meStaff.body)?.role;
+        appendWebOpLog(`[О3.1/О3.2 Крок 6] Вхід staff-1 -> HTTP ${loginStaff.status}, /v1/me HTTP ${meStaff.status}, role="${staffRole}".`);
+        recordCheck(
+            'Крок 6 (вхід staff-1 і role=staff)',
+            loginStaff.status === 200 && Boolean(staffToken) && meStaff.status === 200 && staffRole === 'staff',
+            `loginStaff=${loginStaff.status}, meStaff=${meStaff.status}, role=${staffRole}`
+        );
+
+        // Крок 7: Logout та перевірка, що відкликаний токен більше не приймається (401)
+        const logoutRes = await logoutWebUser({ silent: true, skipRefresh: true });
+        const resAfterLogout = await fetch(`${getApiBase()}/v1/me`, {
+            headers: getWebAuthHeaders(null, staffToken)
+        });
+        appendWebOpLog(`[О3.1 Крок 7] Logout HTTP ${logoutRes.status}, GET /v1/me з відкликаним після Logout токеном -> HTTP ${resAfterLogout.status} (очікується 401).`);
+        recordCheck(
+            'Крок 7 (logout і 401 після відкликання)',
+            logoutRes.ok && resAfterLogout.status === 401,
+            `logout=${logoutRes.status}, afterLogout=${resAfterLogout.status}`
+        );
+    } catch (err) {
+        recordCheck('Виняток під час сценарію', false, err?.message || String(err));
+    } finally {
+        if (createdId) {
+            try {
+                const cleanupLogin = await loginWebUser('student-1', getDemoPasswordForLogin('student-1'), { silent: true, skipRefresh: true });
+                const cleanupToken = cleanupLogin.body?.access_token;
+                if (cleanupToken) {
+                    const cancelRes = await fetch(`${getApiBase()}/v1/enrollments/${createdId}/cancel`, {
+                        method: 'POST',
+                        headers: getWebAuthHeaders(null, cleanupToken),
+                        body: JSON.stringify({ reason: 'Автоочищення після завершення сценарію Web ЛР3' })
+                    });
+                    appendWebOpLog(`[Очищення] Скасовано тестовий запис ${createdId} -> HTTP ${cancelRes.status}.`);
+                }
+            } catch (cleanupErr) {
+                appendWebOpLog(`[Попередження очищення] Не вдалося скасувати ${createdId}: ${cleanupErr?.message || String(cleanupErr)}`);
+            }
+        }
+
+        // Повертаємо сесію початкового користувача (або student-1) для зручності подальшої роботи в інтерфейсі
+        const restoreUser = ['student-1', 'student-2', 'student-3', 'staff-1', 'deanery'].includes(prevUsername)
+            ? prevUsername
+            : 'student-1';
+        try {
+            await loginWebUser(restoreUser, getDemoPasswordForLogin(restoreUser), { silent: true });
+        } catch (restoreErr) {
+            appendWebOpLog(`[Попередження сесії] Не вдалося відновити сесію ${restoreUser}: ${restoreErr?.message || String(restoreErr)}`);
+        }
+
+        const failedChecks = checks.filter((c) => !c.ok);
+        const totalExpectedChecks = 7;
+        if (failedChecks.length === 0 && checks.length === totalExpectedChecks) {
+            appendWebOpLog(`=== Сценарій Web ЛР3 УСПІШНО ЗАВЕРШЕНО (${checks.length}/${totalExpectedChecks} перевірок пройдено), відновлено сесію ${restoreUser} ===`);
+        } else {
+            const summary = failedChecks.map((c) => `${c.step}: ${c.detail}`).join('; ') || `виконано лише ${checks.length}/${totalExpectedChecks} перевірок`;
+            appendWebOpLog(`=== Сценарій Web ЛР3 ЗАВЕРШЕНО З ПОМИЛКАМИ (${checks.length - failedChecks.length}/${totalExpectedChecks} пройдено): ${summary} ===`);
+        }
+        isWebLab3ScenarioRunning = false;
     }
-
-    // Крок 6: Вхід персоналу staff-1 (role=staff) -> перевірка /v1/me
-    const loginStaff = await loginWebUser('staff-1', getDemoPasswordForLogin('staff-1'), { silent: true, skipRefresh: true });
-    appendWebOpLog(`[О3.1/О3.2 Крок 6] Вхід staff-1 -> HTTP ${loginStaff.status}, role="${loginStaff.body?.user?.role}".`);
-
-    // Крок 7: Logout та перевірка, що відкликаний токен більше не приймається (401)
-    const tokenToRevoke = loginStaff.body?.access_token;
-    await logoutWebUser({ silent: true, skipRefresh: true });
-    const resAfterLogout = await fetch(`${getApiBase()}/v1/me`, {
-        headers: getWebAuthHeaders(null, tokenToRevoke)
-    });
-    appendWebOpLog(`[О3.1 Крок 7] GET /v1/me з відкликаним після Logout токеном -> HTTP ${resAfterLogout.status} (очікується 401).`);
-
-    // Повертаємо сесію student-1 для зручності подальшої роботи в інтерфейсі
-    await loginWebUser('student-1', getDemoPasswordForLogin('student-1'), { silent: true });
-    appendWebOpLog(`=== Сценарій Web ЛР3 завершено, відновлено сесію student-1 ===`);
 }
 
 // ============================================================================

@@ -740,6 +740,67 @@ public sealed class EnrollmentService : IWebEnrollmentConfirmationService
                     $"Очікувалася версія v{expectedVersion.Value}, проте поточна версія запису — v{enrollment.Version}.");
             }
 
+            // Перевіряємо наявність запису у decanate_roster за enrollment_id.
+            // Якщо запис уже зафіксовано у відомості контуром РПО (DPC), змінювати групу
+            // неприпустимо — синхронізуємо статус у confirmed та повертаємо 409 Conflict.
+            if (string.Equals(enrollment.Status, "held", StringComparison.Ordinal))
+            {
+                await using var rosterCheckCmd = new NpgsqlCommand(
+                    "SELECT COUNT(*) FROM decanate_roster WHERE enrollment_id = @eid;", conn, tx);
+                rosterCheckCmd.Parameters.AddWithValue("eid", enrollmentId);
+                long inRosterCount = (long)(await rosterCheckCmd.ExecuteScalarAsync(cancellationToken) ?? 0L);
+
+                if (inRosterCount > 0)
+                {
+                    int confirmedVersion = enrollment.Version + 1;
+                    await using var confirmCmd = new NpgsqlCommand(@"
+                        UPDATE enrollment
+                        SET status = 'confirmed',
+                            version = @version
+                        WHERE id = @id AND status = 'held';", conn, tx);
+                    confirmCmd.Parameters.AddWithValue("id", enrollmentId);
+                    confirmCmd.Parameters.AddWithValue("version", confirmedVersion);
+                    await confirmCmd.ExecuteNonQueryAsync(cancellationToken);
+
+                    await tx.CommitAsync(cancellationToken);
+
+                    return ServiceResult<WebEnrollmentResponseDto>.Failure(
+                        StatusCodes.Status409Conflict,
+                        "enrollment_already_confirmed",
+                        "Зміна групи неможлива",
+                        "Запис уже внесено до відомості деканату (decanate_roster) і переведено у стан 'confirmed'; зміна групи заборонена.");
+                }
+            }
+
+            DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+            if (string.Equals(enrollment.Status, "expired", StringComparison.Ordinal)
+                || (string.Equals(enrollment.Status, "held", StringComparison.Ordinal) && enrollment.ExpiresAt < nowUtc))
+            {
+                if (string.Equals(enrollment.Status, "held", StringComparison.Ordinal))
+                {
+                    await using var expCmd = new NpgsqlCommand(
+                        "UPDATE enrollment SET status = 'expired', version = version + 1 WHERE id = @id AND status = 'held';", conn, tx);
+                    expCmd.Parameters.AddWithValue("id", enrollmentId);
+                    int expRows = await expCmd.ExecuteNonQueryAsync(cancellationToken);
+                    if (expRows > 0)
+                    {
+                        await _groupRepo.IncrementAvailableAsync(enrollment.GroupId, conn, tx, cancellationToken);
+                        await _enrollmentRepo.UpdateStudentStatsAsync(studentId, -1, -enrollment.Ects, conn, tx, cancellationToken);
+                    }
+                    await tx.CommitAsync(cancellationToken);
+                }
+                else
+                {
+                    await tx.RollbackAsync(cancellationToken);
+                }
+
+                return ServiceResult<WebEnrollmentResponseDto>.Failure(
+                    StatusCodes.Status409Conflict,
+                    "enrollment_expired",
+                    "Термін резервування сплив",
+                    "Час утримання місця (held) завершився, запис перейшов у стан 'expired'; зміна групи неможлива.");
+            }
+
             if (!string.Equals(enrollment.Status, "held", StringComparison.Ordinal))
             {
                 await tx.RollbackAsync(cancellationToken);
@@ -793,7 +854,6 @@ public sealed class EnrollmentService : IWebEnrollmentConfirmationService
                     $"Навчальна група '{newGroup.Id}' закрита працівником деканату.");
             }
 
-            DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
             if (!EnrollmentDomainRules.IsWithinEnrollmentWindow(nowUtc, newGroup.OpensAt, newGroup.ClosesAt))
             {
                 await tx.RollbackAsync(cancellationToken);

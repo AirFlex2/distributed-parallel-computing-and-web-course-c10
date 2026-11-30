@@ -986,4 +986,197 @@ public sealed partial class E2EHttpEndpointTests
             await TestEnvironment.CleanupTestDataAsync(studentId, groupId, discId, testRequestId);
         }
     }
+
+    [SkippableFact]
+    public async Task JointScenario_PatchGroup_WhenAlreadyInDecanateRosterButStillHeld_Returns409AndSyncsConfirmed()
+    {
+        Skip.If(!await IsDatabaseAvailableAsync(), "PostgreSQL is not accessible. Integration test skipped.");
+
+        string studentId = "student-e2e-patch-roster";
+        string groupId1 = "GRP-E2E-PATCH-R1";
+        string discId1 = "DISC-E2E-PATCH-R1";
+        string groupId2 = "GRP-E2E-PATCH-R2";
+        string discId2 = "DISC-E2E-PATCH-R2";
+        Guid heldEnrollmentId = Guid.NewGuid();
+        Guid testRequestId = Guid.NewGuid();
+
+        await TestEnvironment.CleanupTestDataAsync(studentId, groupId1, discId1);
+        await TestEnvironment.CleanupTestDataAsync(studentId, groupId2, discId2);
+        try
+        {
+            await EnsureTestStudentAsync(studentId, maxDisciplines: 5, activeCount: 1, activeEcts: 3.0m);
+            await EnsureTestGroupAsync(groupId1, discId1, seats: 5, available: 4, opensAt: DateTimeOffset.UtcNow.AddDays(-1), closesAt: DateTimeOffset.UtcNow.AddDays(1), dpcSandboxEnabled: true);
+            await EnsureTestGroupAsync(groupId2, discId2, seats: 5, available: 5, opensAt: DateTimeOffset.UtcNow.AddDays(-1), closesAt: DateTimeOffset.UtcNow.AddDays(1), dpcSandboxEnabled: true);
+
+            await using var conn = await TestEnvironment.OpenConnectionAsync();
+
+            await using (var insEnr = new NpgsqlCommand(@"
+                INSERT INTO enrollment (id, student_id, group_id, discipline_id, status, version, created_at, expires_at)
+                VALUES (@id, @sid, @gid, @did, 'held', 1, NOW(), @expires);", conn))
+            {
+                insEnr.Parameters.AddWithValue("id", heldEnrollmentId);
+                insEnr.Parameters.AddWithValue("sid", studentId);
+                insEnr.Parameters.AddWithValue("gid", groupId1);
+                insEnr.Parameters.AddWithValue("did", discId1);
+                insEnr.Parameters.AddWithValue("expires", DateTimeOffset.UtcNow.AddMinutes(15));
+                await insEnr.ExecuteNonQueryAsync();
+            }
+
+            await using (var insReq = new NpgsqlCommand(@"
+                INSERT INTO enrollment_requests (id, student_id, group_id, status, created_at, enrollment_id)
+                VALUES (@rid, @sid, @gid, 'done', NOW(), @eid);", conn))
+            {
+                insReq.Parameters.AddWithValue("rid", testRequestId);
+                insReq.Parameters.AddWithValue("sid", studentId);
+                insReq.Parameters.AddWithValue("gid", groupId1);
+                insReq.Parameters.AddWithValue("eid", heldEnrollmentId);
+                await insReq.ExecuteNonQueryAsync();
+            }
+
+            await using (var insRoster = new NpgsqlCommand(@"
+                INSERT INTO decanate_roster (request_id, student_id, group_id, discipline_id, ects, enrollment_id, assignment_type, created_at)
+                VALUES (@rid, @sid, @gid, @did, 3.0, @eid, 'joint_web_enrollment', NOW());", conn))
+            {
+                insRoster.Parameters.AddWithValue("rid", testRequestId);
+                insRoster.Parameters.AddWithValue("sid", studentId);
+                insRoster.Parameters.AddWithValue("gid", groupId1);
+                insRoster.Parameters.AddWithValue("did", discId1);
+                insRoster.Parameters.AddWithValue("eid", heldEnrollmentId);
+                await insRoster.ExecuteNonQueryAsync();
+            }
+
+            var client = await CreateAuthenticatedWebClientAsync(studentId);
+            var patchContent = new StringContent(
+                JsonSerializer.Serialize(new { group_id = groupId2 }),
+                Encoding.UTF8,
+                "application/json");
+
+            var patchResp = await client.PatchAsync($"/v1/enrollments/{heldEnrollmentId}", patchContent);
+            Assert.Equal(HttpStatusCode.Conflict, patchResp.StatusCode);
+
+            var patchJson = await patchResp.Content.ReadAsStringAsync();
+            using var patchDoc = JsonDocument.Parse(patchJson);
+            Assert.Equal("enrollment_already_confirmed", patchDoc.RootElement.GetProperty("error_code").GetString());
+
+            await using var chkConn = await TestEnvironment.OpenConnectionAsync();
+            await using (var cmdEnr = new NpgsqlCommand("SELECT group_id, status, version FROM enrollment WHERE id = @eid;", chkConn))
+            {
+                cmdEnr.Parameters.AddWithValue("eid", heldEnrollmentId);
+                await using var rdr = await cmdEnr.ExecuteReaderAsync();
+                Assert.True(await rdr.ReadAsync());
+                Assert.Equal(groupId1, rdr.GetString(0));
+                Assert.Equal("confirmed", rdr.GetString(1));
+                Assert.Equal(2, rdr.GetInt32(2));
+            }
+
+            await using (var cmdGrp1 = new NpgsqlCommand("SELECT available FROM discipline_group WHERE id = @gid;", chkConn))
+            {
+                cmdGrp1.Parameters.AddWithValue("gid", groupId1);
+                Assert.Equal(4, (int)(await cmdGrp1.ExecuteScalarAsync())!);
+            }
+
+            await using (var cmdGrp2 = new NpgsqlCommand("SELECT available FROM discipline_group WHERE id = @gid;", chkConn))
+            {
+                cmdGrp2.Parameters.AddWithValue("gid", groupId2);
+                Assert.Equal(5, (int)(await cmdGrp2.ExecuteScalarAsync())!);
+            }
+
+            await using (var cmdRoster = new NpgsqlCommand("SELECT group_id FROM decanate_roster WHERE enrollment_id = @eid;", chkConn))
+            {
+                cmdRoster.Parameters.AddWithValue("eid", heldEnrollmentId);
+                Assert.Equal(groupId1, (string)(await cmdRoster.ExecuteScalarAsync())!);
+            }
+        }
+        finally
+        {
+            await TestEnvironment.CleanupTestDataAsync(studentId, groupId1, discId1, testRequestId);
+            await TestEnvironment.CleanupTestDataAsync(studentId, groupId2, discId2);
+        }
+    }
+
+    [SkippableFact]
+    public async Task JointScenario_PatchGroup_WhenHeldExpiredAndNotInRoster_Returns409AndMarksExpired()
+    {
+        Skip.If(!await IsDatabaseAvailableAsync(), "PostgreSQL is not accessible. Integration test skipped.");
+
+        string studentId = "student-e2e-patch-exp";
+        string groupId1 = "GRP-E2E-PATCH-E1";
+        string discId1 = "DISC-E2E-PATCH-E1";
+        string groupId2 = "GRP-E2E-PATCH-E2";
+        string discId2 = "DISC-E2E-PATCH-E2";
+        Guid heldEnrollmentId = Guid.NewGuid();
+
+        await TestEnvironment.CleanupTestDataAsync(studentId, groupId1, discId1);
+        await TestEnvironment.CleanupTestDataAsync(studentId, groupId2, discId2);
+        try
+        {
+            await EnsureTestStudentAsync(studentId, maxDisciplines: 5, activeCount: 1, activeEcts: 3.0m);
+            await EnsureTestGroupAsync(groupId1, discId1, seats: 5, available: 4, opensAt: DateTimeOffset.UtcNow.AddDays(-1), closesAt: DateTimeOffset.UtcNow.AddDays(1));
+            await EnsureTestGroupAsync(groupId2, discId2, seats: 5, available: 5, opensAt: DateTimeOffset.UtcNow.AddDays(-1), closesAt: DateTimeOffset.UtcNow.AddDays(1));
+
+            await using var conn = await TestEnvironment.OpenConnectionAsync();
+            DateTimeOffset expiredPast = DateTimeOffset.UtcNow.AddMinutes(-10);
+            await using (var insEnr = new NpgsqlCommand(@"
+                INSERT INTO enrollment (id, student_id, group_id, discipline_id, status, version, created_at, expires_at)
+                VALUES (@id, @sid, @gid, @did, 'held', 1, @created, @expires);", conn))
+            {
+                insEnr.Parameters.AddWithValue("id", heldEnrollmentId);
+                insEnr.Parameters.AddWithValue("sid", studentId);
+                insEnr.Parameters.AddWithValue("gid", groupId1);
+                insEnr.Parameters.AddWithValue("did", discId1);
+                insEnr.Parameters.AddWithValue("created", expiredPast.AddMinutes(-15));
+                insEnr.Parameters.AddWithValue("expires", expiredPast);
+                await insEnr.ExecuteNonQueryAsync();
+            }
+
+            var client = await CreateAuthenticatedWebClientAsync(studentId);
+            var patchContent = new StringContent(
+                JsonSerializer.Serialize(new { group_id = groupId2 }),
+                Encoding.UTF8,
+                "application/json");
+
+            var patchResp = await client.PatchAsync($"/v1/enrollments/{heldEnrollmentId}", patchContent);
+            Assert.Equal(HttpStatusCode.Conflict, patchResp.StatusCode);
+
+            var patchJson = await patchResp.Content.ReadAsStringAsync();
+            using var patchDoc = JsonDocument.Parse(patchJson);
+            Assert.Equal("enrollment_expired", patchDoc.RootElement.GetProperty("error_code").GetString());
+
+            await using var chkConn = await TestEnvironment.OpenConnectionAsync();
+            await using (var cmdEnr = new NpgsqlCommand("SELECT group_id, status FROM enrollment WHERE id = @eid;", chkConn))
+            {
+                cmdEnr.Parameters.AddWithValue("eid", heldEnrollmentId);
+                await using var rdr = await cmdEnr.ExecuteReaderAsync();
+                Assert.True(await rdr.ReadAsync());
+                Assert.Equal(groupId1, rdr.GetString(0));
+                Assert.Equal("expired", rdr.GetString(1));
+            }
+
+            await using (var cmdGrp1 = new NpgsqlCommand("SELECT available FROM discipline_group WHERE id = @gid;", chkConn))
+            {
+                cmdGrp1.Parameters.AddWithValue("gid", groupId1);
+                Assert.Equal(5, (int)(await cmdGrp1.ExecuteScalarAsync())!);
+            }
+
+            await using (var cmdGrp2 = new NpgsqlCommand("SELECT available FROM discipline_group WHERE id = @gid;", chkConn))
+            {
+                cmdGrp2.Parameters.AddWithValue("gid", groupId2);
+                Assert.Equal(5, (int)(await cmdGrp2.ExecuteScalarAsync())!);
+            }
+
+            await using (var cmdStud = new NpgsqlCommand("SELECT active_count, active_ects FROM student WHERE id = @sid;", chkConn))
+            {
+                cmdStud.Parameters.AddWithValue("sid", studentId);
+                await using var rdr = await cmdStud.ExecuteReaderAsync();
+                Assert.True(await rdr.ReadAsync());
+                Assert.Equal(0, rdr.GetInt32(0));
+                Assert.Equal(0.0m, rdr.GetDecimal(1));
+            }
+        }
+        finally
+        {
+            await TestEnvironment.CleanupTestDataAsync(studentId, groupId1, discId1);
+            await TestEnvironment.CleanupTestDataAsync(studentId, groupId2, discId2);
+        }
+    }
 }

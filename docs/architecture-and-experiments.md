@@ -6,6 +6,9 @@
 
 ## 1. Модель предметної області С10 та діаграми станів
 
+- **Спільний ресурс та головний інваріант**: таблиця `discipline_group` і представлення `VIEW group_seats` (`taken = GREATEST(seats - available, roster_count)`). Інваріант системи: $\text{taken} \le \text{seats}$ і $\text{available} \ge 0$ без перевищення квоти навіть за конкурентних запитів та повторного доставлення задач.
+- **Математичний еталон РПО ЛР2**: інтенсивність заявок $\lambda(t) = B + A e^{-t/\tau}$ ($A=50$, $B=5$, $\tau=10$, $T=60$) з аналітичною первісною $F(t) = B t - A\tau e^{-t/\tau}$ і точним значенням $I_{\text{ref}}(0,60) = 798.7606239117$.
+
 ### 1.1 Життєвий цикл Web-запису (`enrollment`, О1.1 Web)
 
 ```mermaid
@@ -24,11 +27,11 @@ stateDiagram-v2
 | *(новий)* | `POST /v1/enrollments` | `held` | `v = 1` | `available - 1`, `active_count + 1`, `active_ects + ects` |
 | `held` (у відомості `decanate_roster`) | `POST /v1/enrollments/{id}/confirm` | `confirmed` | `v + 1` | Без змін; без запису в `decanate_roster` повертає `409 roster_registration_required` |
 | `held` | `POST /v1/enrollments/{id}/registrations` | `confirmed` | `v + 1` | Без змін; РПО створює запис у `decanate_roster` і сповіщає Web |
-| `held` | `PATCH /v1/enrollments/{id}` (`If-Match`) | `held` | `v + 1` | Переносить бронь у нову групу, перевіряє ліміти та коригує `active_ects` |
+| `held` (непросрочений, відсутній у `decanate_roster`) | `PATCH /v1/enrollments/{id}` (`If-Match`) | `held` | `v + 1` | Переносить бронь у нову групу, перевіряє ліміти та коригує `active_ects`; за наявності в `decanate_roster` синхронізує `confirmed` і повертає `409`; при спливі `expires_at` переводить у `expired` і повертає `409` |
 | `held` | `POST /v1/enrollments/{id}/cancel` | `cancelled` | `v + 1` | `available + 1`, `active_count - 1`, `active_ects - ects` |
 | `held` ($t > \text{expires\_at}$) | Таймер (2 с) / звернення | `expired` | `v + 1` | `available + 1`, `active_count - 1`, `active_ects - ects` |
 | `confirmed` | `POST /confirm` | `confirmed` | Без змін | Ідемпотентно `200 OK` |
-| `confirmed` | `POST /cancel` або `/registrations` | `confirmed` | Без змін | Відмова `409 Conflict` |
+| `confirmed` | `POST /cancel`, `PATCH` або `/registrations` | `confirmed` | Без змін | Відмова `409 Conflict` |
 
 ### 1.2 Життєвий цикл заявки РПО (`enrollment_requests`, О1.1 РПО)
 
@@ -67,8 +70,9 @@ erDiagram
 ```
 
 - **Контрольована денормалізація і композитні FK (`005_composite_foreign_keys.sql`)**: атрибут `discipline_id` дублюється в `enrollment` та `decanate_roster` для часткового індексу `idx_enrollment_active_student_discipline(student_id, discipline_id) WHERE status IN ('held', 'confirmed')` і захищається складеним `FOREIGN KEY (group_id, discipline_id) REFERENCES discipline_group(id, discipline_id)`.
-- **Незмінність міграцій**: `DatabaseInitializer` звіряє SHA-256 кожного SQL-файлу (`001`–`012`) із таблицею `schema_migrations`. Проблема індексу `003` vs `004` виправлена за правилом roll-forward у `006_global_unique_idempotency_key.sql`.
-- **Точні величини та час**: ЄКТС зберігаються у `NUMERIC(3,1)` і обчислюються через `decimal`; часові мітки у `TIMESTAMPTZ` (UTC); часове вікно вибору $[opens\_at, closes\_at)$ перевіряється чистою функцією `EnrollmentDomainRules.IsWithinEnrollmentWindow`.
+- **Незмінність міграцій**: `DatabaseInitializer` звіряє SHA-256 кожного SQL-файлу (`001`–`013`) із таблицею `schema_migrations`. Проблема індексу `003` vs `004` виправлена за правилом roll-forward у `006_global_unique_idempotency_key.sql`.
+- **Масштабований тестовий пул Web О2.1 (`013_web_o21_500_students.sql`)**: додає 500 ізольованих студентів `student-web-o21-001`..`student-web-o21-500` (із синхронізацією у `web_users` тригером `trg_sync_student_to_web_users` з міграції `012`) без модифікації наявної міграції `011`.
+- **Точні величини та час**: ЄКТС зберігаються у `NUMERIC(3,1)` і обчислюються через `decimal`; часові мітки у `TIMESTAMPTZ` (UTC); часове вікно вибору $[opens\_at, closes\_at)$ перевіряється чистою функцією `EnrollmentDomainRules.IsWithinEnrollmentWindow` з урахуванням `Europe/Kyiv`.
 
 ---
 
@@ -86,10 +90,10 @@ erDiagram
 - **Fault O2.3 (`FaultInjector.cs`)**: при `FAULTS=on` і наявності `/faults/after_commit_before_response` прапорець атомарно переміщується/видаляється після `tx.CommitAsync()`, логується `fault.hit`, і процес завершується з кодом `137` до надсилання HTTP-відповіді.
 - **Повтори клієнта О2.4 (`client/api.js`)**: один `Idempotency-Key` на операцію, `maxAttempts = 4`, `attemptTimeoutMs = 3500`, `totalBudgetMs = 8000` через `AbortController` (включаючи читання тіла відповіді), експоненційний відступ із джитером і дотриманням $\text{delay} \ge \text{Retry-After}$; постійні помилки (`400`, `401`, `403`, `404`, `422`, предметні `409`) не повторюються; при вичерпанні бюджету виводиться **«Результат невідомий»**.
 
-### 3.3 Серверна автентифікація, об'єктний доступ і CORS (Web ЛР3: О3.1–О3.4)
-- **Непрозорі токени (О3.1)**: таблиці `web_users` (`PBKDF2-SHA256`, 100 000 ітерацій з сіллю) та `web_auth_tokens` (SHA-256 хеш токена `wbt_...`, `expires_at`, `revoked_at`). Перевіряються у `RequestIdentityMiddleware` для обох вузлів `app-a` і `app-b`. Заголовок `X-User-Id` повністю ігнорується. Служебний `API_AUTH_TOKEN` РПО та користувацькі Web-токени суворо ізольовані (`401` при перехресному використанні).
-- **Доступ до об'єктів та RBAC (О3.2)**: списки `/v1/enrollments` та `/v1/students` фільтруються за поточним автентифікованим користувачем; читання/зміна/підтвердження/скасування чужого чи відсутнього `enrollmentId` однаково повертають `404`; `PATCH /v1/enrollments/{id}` перевіряє заголовок `If-Match` за його наявності (`409` при конфлікті версії) та оновлює `ETag`; поля власника/статусу/версії в тілі заборонені (`422`); `POST /v1/groups/{id}/close` дозволено лише для `staff` (`403` для `user`, `401` без токена).
-- **CORS (О3.3)**: у `Program.cs` задано явний білий список `CORS_ALLOWED_ORIGINS` (`http://localhost:3000`, `http://127.0.0.1:3000`), методи `GET, POST, PATCH, OPTIONS` та дозволені заголовки; сторонній `Origin` не отримує `Access-Control-Allow-Origin` (і ніколи `*`).
+### 3.3 Серверна автентифікація, об'єктний доступ, захист `PATCH` і CORS (Web ЛР3: О3.1–О3.4)
+- **Непрозорі токени (О3.1)**: таблиці `web_users` (`PBKDF2-SHA256`, 100 000 ітерацій з сіллю) та `web_auth_tokens` (SHA-256 хеш токена `wbt_...`, `expires_at`, `revoked_at`). Перевіряються у `RequestIdentityMiddleware` для обох вузлів `app-a` і `app-b`. Заголовок `X-User-Id` повністю ігнорується. Службовий `API_AUTH_TOKEN` РПО та користувацькі Web-токени суворо ізольовані (`401` при перехресному використанні).
+- **Доступ до об'єктів, RBAC і гонка `PATCH` (О3.2)**: списки `/v1/enrollments` та `/v1/students` фільтруються за поточним автентифікованим користувачем; читання/зміна/підтвердження/скасування чужого чи відсутнього `enrollmentId` однаково повертають `404`; `PATCH /v1/enrollments/{id}` перевіряє `If-Match` за наявності заголовка (`409` при конфлікті версії), всередині транзакції перевіряє відсутність запису в `decanate_roster` (інакше синхронізує `confirmed` і повертає `409 enrollment_already_confirmed`) та непросроченість строку `held` (`enrollment.Status == "expired"` або `expires_at < NOW()` повертають `409 enrollment_expired`); поля власника/статусу/версії в тілі заборонені (`422`); `POST /v1/groups/{id}/close` дозволено лише для `staff` (`403` для `user`, `401` без токена).
+- **CORS і повторюваний сценарій клієнта (О3.3–О3.4)**: у `Program.cs` задано явний білий список `CORS_ALLOWED_ORIGINS` (`http://localhost:3000`, `http://127.0.0.1:3000`), методи `GET, POST, PATCH, OPTIONS` та дозволені заголовки; сторонній `Origin` не отримує `Access-Control-Allow-Origin` (і ніколи `*`). У `client/api.js` функція `runWebLab3Scenario()` загорнута в `try/catch/finally`, перевіряє фактичний HTTP-статус кожного із 7 кроків, попередньо підчищає старі `held`-записи у тестовій групі, у `finally` скасовує створене бронювання, відновлює сесію користувача та виводить успіх лише за умови проходження 7/7 перевірок.
 
 ---
 
@@ -105,37 +109,71 @@ erDiagram
 - $t_1$ — прийом `POST /v1/enrollment-requests`, $t_2$ — старт обробки (`started_at`), $t_3$ — коміт рішення (`finished_at`), $t_4$ — перше читання термінального стану клієнтом (`first_read_at`, атомарний `UPDATE` лише коли `status IN ('done','rejected','failed') AND first_read_at IS NULL`).
 - При оцінці закону Літтла $L = \lambda \cdot W$ `MetricsCollector` обчислює точний часовий інтеграл $\frac{1}{T}\int Q(t)dt$ та незалежну 100 мс вибірку.
 
-### 4.3 Кластер Ray, `IN_FLIGHT_LIMIT`, приймач ефекту та відновлення (РПО ЛР3: О3.1–О3.4)
-1. **Захищений диспетчер Ray (`ray_worker/app.py`)**:
+### 4.3 Бекенд `DPC_EXECUTION_BACKEND=local|ray`, Ray-кластер і відновлення (РПО ЛР3: О3.1–О3.4)
+1. **Перемикач бекенду (`DPC_EXECUTION_BACKEND`, `ServiceOptions.cs`, `RayTaskClient.cs`)**:
+   - Значення за замовчуванням: `ray` (диспетчеризація через `RAY_DISPATCHER_URL` у `ray-head`, при порожньому `RAY_DISPATCHER_URL` у xUnit-тестах автоматично працює локальний виконавець).
+   - Значення `local`: `RayTaskClient.ExecuteAsync` явно спрямовує задачі у локальний in-process виконавець (`ExecuteInProcessWithRetryAsync`) із тією ж моделлю затримки, ретраїв та викликом `RayEffectReceiverService` (`worker_id = inproc:app-a`) без звернення до Ray-кластера; актуальне значення відображається в `GET /metrics` (`configuration.dpc_execution_backend`).
+2. **Захищений диспетчер Ray (`ray_worker/app.py`)**:
    - Головний вузол `ray-head` запускається з `--num-cpus=0` (координатор кластера та FastAPI-диспетчер `/dispatch`), а окремий контейнер `ray-worker` виділяє `--num-cpus=4` для фактичного виконання `@ray.remote`-задач. Порт `8266` у `compose.yaml` публікується лише на `127.0.0.1:8266:8266`; контейнер `app-a` очікує `ray-head: service_healthy`.
    - `POST /dispatch` перевіряє `Authorization: Bearer <API_AUTH_TOKEN>` (`401`) та `X-Ray-Internal-Secret` (`403`) через `hmac.compare_digest`, обмежує параметри (`slow_min_ms`/`slow_max_ms <= 5000`, `max_retries <= 5`), а `execute_dpc_enrollment_task` використовує виключно конфігурацію `INTERNAL_RECEIVER_URL`, `API_AUTH_TOKEN` і `INTERNAL_RECEIVER_SECRET` зі змінних оточення Ray-контейнера.
-2. **Обмежувач незавершених задач (`IN_FLIGHT_LIMIT`, О3.2)**:
+3. **Обмежувач незавершених задач (`IN_FLIGHT_LIMIT`, О3.2)**:
    - В `EnrollmentWorkerPool` дозвіл на незавершену задачу (`WaitForInFlightSlotAsync`/`WaitForInFlightSlotBlocking`) під захистом `_dequeueGate` (`SemaphoreSlim(1, 1)`) береться **до** вилучення заявки з обмеженої черги. Звільнення слота виконується в `finally` одразу після завершення задачі незалежно від порядку фінішу.
-3. **Атомарний приймач і дедуплікація (`RayEffectReceiverService`, О3.3)**:
-   - Повільна перевірка (200–700 мс) виконується у віддаленому Ray-воркері поза транзакцією БД, після чого Ray викликає `POST /v1/internal/ray-effect-receiver`.
+4. **Атомарний приймач і дедуплікація (`RayEffectReceiverService`, О3.3)**:
+   - Повільна перевірка (200–700 мс) виконується у віддаленому Ray-воркері (або в локальному виконавці при `DPC_EXECUTION_BACKEND=local`) поза транзакцією БД, після чого викликається приймач `RayEffectReceiverService`.
    - У межах однієї транзакції PostgreSQL під `pg_advisory_xact_lock(202633, hashtext(request_id))` приймач перевіряє `dpc_applied_effects`: якщо рішення вже зафіксовано, інкрементується `delivery_count` і повертається збережене рішення без повторної зміни `decanate_roster` чи `discipline_group.available`.
-4. **Відмова після ефекту (`after_effect_before_ack`, О3.4) і захист від порчі статусу**:
+5. **Відмова після ефекту (`after_effect_before_ack`, О3.4) і захист від порчі статусу**:
    - За `FAULTS=on` і наявності файлу `/faults/after_effect_before_ack` Ray-воркер після отримання `200 OK` від приймача атомарно захоплює і видаляє прапорець, пише JSON-подію `fault.hit` і аварійно завершується (`os._exit(137)`). Ray автоматично виконує retry задачі, а приймач ідемптотентно повертає збережений ефект (`delivery_count >= 2`).
    - Якщо HTTP-відповідь диспетчера Ray втрачена після запису `done` або `rejected` у `dpc_applied_effects`, `EnrollmentRequestRepository.UpdateStatusAsync` блокує перезапис уже зафіксованих термінальних станів (`NOT IN ('done', 'rejected')` і `NOT EXISTS` у `dpc_applied_effects`), а `EnrollmentRequestProcessor` перед записом `failed` виконує звірку з `dpc_applied_effects` (`GetAppliedEffectDecisionAsync`), зберігаючи істинний статус `done` або `rejected`.
 
 ---
 
-## 5. Повні експериментальні результати ЛР1 та ЛР2
+## 5. Повні експериментальні результати ЛР1–ЛР3
 
-*(Тестовий стенд: AMD Ryzen 7 5700X3D, 32 ГБ DDR4, Windows 11 Pro / Docker Desktop WSL2, `.NET 8.0 Release`).*
+**Конфігурація вимірювального стенду**:
+- **Процесор (CPU)**: `AMD Ryzen 7 5700X3D` — **8 фізичних ядер / 16 логічних процесорів**.
+- **Хост-система**: Windows 11 Pro, `32 ГБ` DDR4, `.NET 8.0 Release`.
+- **Ресурси Docker Desktop (WSL2)**: виділено `16` логічних CPU та `15.58 GiB` (`16 724 652 032` байт) ОЗУ; для контейнерів `app-a`, `app-b`, `postgres`, `nginx` жорсткі обмеження CPU/RAM не задано, `ray-head` запущено з `--num-cpus=0` та `shm_size=512mb`, `ray-worker` — з `--num-cpus=4` та `shm_size=512mb`.
 
-### 5.1 Досліди ЛР1 (5 прогонів та вибірка $N=500$)
-- **О1.2 (50 паралельних клієнтів, 8 с, `QUEUE_CAPACITY=100`, `WORKERS=3`)**: 155–160 відповідей `202`, ~8320–8365 `429 Retry-After: 1` без навантаження на БД, пікова черга `100/100`; затримка `/health` (Nginx): p50 = `1.05–1.30` мс, **p95 = `4.8–6.7` мс** ($\le 100$ мс); `/health-app-a`: **p95 = `2.0–2.7` мс**.
-- **О1.4 (SAFE vs UNSAFE на `DISC-TEST-SAFE`, 5 місць, 20 клієнтів)**: SAFE — `5 done / 15 rejected`, `roster_count = 5`, `invariant_holds = true`; UNSAFE — `7–11 done`, `roster_count = 7–11 > 5`, `invariant_holds = false`.
-- **Д1.2 (Закон Літтла, 30 запитів у `DISC-DPC-01`)**: розбіжність $L_{\text{theor}}$ та інтегралу $\int Q(t)dt$ становить `0.15–0.25%` ($\le 10\%$), з 100 мс семплером — `0.10–1.30%` ($\le 15\%$), 0 порушень монотонності.
-- **Д1.3 та Д1.1 (пакет 20 запитів)**: `custom_monitor` (`processing` p50 `420–480` мс) vs `system_channel` (`385–500` мс); `async_tasks` (`390–565` мс) vs `dedicated_threads` (`415–505` мс).
-- **Д1.4 (`SIGTERM`, 10 заявок)**: новий запит отримує `503` з `X-Request-ID`, 10/10 заявок доведено до `done` за ~1.56–2.20 с.
-- **О1.5 (Емпірична вибірка $N=500$, `scripts/empirical_metrics_500.json`)**: `done=150`, `rejected=350`, `failed=0`, `monotonic_order_violations=0`; час відповіді `POST 202`: медіана `3.2` мс (p95 `79.6` мс, p99 `85.5` мс при 50 потоках), тоді як `full_domain_execution_ms`: p50 `7654.1` мс, p95 `8136.9` мс (`queue_wait_ms` p50 `7203.4` мс, `processing_time_ms` p50 `464.0` мс, `delivery_wait_ms` p50 `57.1` мс).
+### 5.1 Досліди ЛР1, емпірична вибірка N=500 та Web О2.1 на 500 студентах
+- **О1.2 РПО (50 паралельних клієнтів, 8 с, `QUEUE_CAPACITY=100`, `WORKERS=3`)**: 155–160 відповідей `202`, ~8320–8365 `429 Retry-After: 1` без навантаження на БД, пікова черга `100/100`; затримка `/health` (Nginx): p50 = `1.05–1.30` мс, **p95 = `4.8–6.7` мс** ($\le 100$ мс); `/health-app-a`: **p95 = `2.0–2.7` мс**.
+- **О1.4 РПО (SAFE vs UNSAFE на `DISC-TEST-SAFE`, 5 місць, 20 клієнтів)**: SAFE — `5 done / 15 rejected`, `roster_count = 5`, `invariant_holds = true`; UNSAFE — `7–11 done`, `roster_count = 7–11 > 5`, `invariant_holds = false`.
+- **Д1.2 РПО (Закон Літтла, 30 запитів у `DISC-DPC-01`)**: розбіжність $L_{\text{theor}}$ та інтегралу $\int Q(t)dt$ становить `0.15–0.25%` ($\le 10\%$), з 100 мс семплером — `0.10–1.30%` ($\le 15\%$), 0 порушень монотонності.
+- **Д1.3 та Д1.1 РПО (пакет 20 запитів)**: `custom_monitor` (`processing` p50 `420–480` мс) vs `system_channel` (`385–500` мс); `async_tasks` (`390–565` мс) vs `dedicated_threads` (`415–505` мс).
+- **Д1.4 РПО (`SIGTERM`, 10 заявок)**: новий запит отримує `503` з `X-Request-ID`, 10/10 заявок доведено до `done` за ~1.56–2.20 с.
+- **О1.5 РПО (Емпірична вибірка $N=500$, `scripts/empirical_metrics_500.json`)**: `done=150`, `rejected=350`, `failed=0`, `monotonic_order_violations=0`; час відповіді `POST 202`: медіана `3.2` мс (p95 `79.6` мс, p99 `85.5` мс при 50 потоках), тоді як `full_domain_execution_ms`: p50 `7654.1` мс, p95 `8136.9` мс (`queue_wait_ms` p50 `7203.4` мс, `processing_time_ms` p50 `464.0` мс, `delivery_wait_ms` p50 `57.1` мс).
+- **Web О2.1 (500 студентів на 25 місць, `student-web-o21-001..500`, `WEB-CONC-25`)**: за `0.762 с` (розподіл 250 запитів на `app-a :8001` та 250 на `app-b :8002`) отримано рівно `25` відповідей `201 Created` (переможців `app-a=12`, `app-b=13`), `475` відповідей `409 Conflict`, інших статусів `0`; підсумковий стан групи: `available=0`, `taken=25/25`, `invariant_holds=true`.
 
 ### 5.2 Досліди РПО ЛР2 (`POST /v1/compute`, `scripts/measure_compute.ps1`)
-- **Точність (О2.2, інтервал $[0, 60]$, еталон $I_{\text{ref}} = 798.7606239117$)**: при подвоєнні $n$ (`100 -> 200 -> 400 -> 800 -> 1600 -> 3200 -> 20000 -> 200000`) похибка падає рівно в `4.0000` раза (`O(h^2)`): від `1.4962e-1` при $n=100$ до `3.7405e-8` при $n=200\,000$.
-- **Прискорення й профілювання (`bench_n = 250\,000\,000`, О2.3)**:
-  - Медіани часу (3 прогони без профайлера): $T_1 = 1.5289\text{ с}$, $T_2 = 0.8658\text{ с}$ ($S=1.766$, $E=88.3\%$), $T_4 = 0.4911\text{ с}$ ($S=3.113$, $E=77.8\%$).
-  - Послідовна інфраструктурна фаза `spawn+IPC` ($n=100$): `0.0648 с` ($p=1$), `0.0821 с` ($p=2$), `0.0883 с` ($p=4$ — `17.98%` загального часу, теоретична межа Амдала $S_{\text{theor}}(4) = 3.365$, залишок конкуренції за пам'ять/all-core boost `0.0368 с`).
-  - `dotnet-trace` `Exclusive CPU` на циклі інтегрування: `98.76%` (`naive`) та `96.68%` (`composite`). Заміна параметра ядра `naive -> composite` (скорочення викликів `Math.Exp` із $2n$ до $n+p$): при $p=1$ прискорення `2.165x` (`3.1916 с -> 1.4743 с`), при $p=4$ — `1.931x` (`0.9988 с -> 0.5171 с`) зі збереженням точності ($|I_{\text{comp}} - I_{\text{naive}}| < 3 \times 10^{-10}$).
-- **Режими пам'яті (`n = 10\,000\,000` у `measure_compute.ps1`, О2.4)**: при $p=4$ режим `none` втрачає ~73.3% суми (`212.938614`, похибка `585.82`), `lock` точний (`abs_err = 9.05e-11`), але триває `0.6729 с` (у 7.14 раза повільніше за `local` `0.0943 с` з `abs_err = 1.66e-11`). У швидкій перевірці `verify_all.ps1` при `n = 2\,000\,000` похибка `none` становить ~`500–552`.
+- **Точність (О2.2, інтервал $[0, 60]$, еталон $I_{\text{ref}} = 798.7606239117$)**: при подвоєнні $n$ (`100 -> 200 -> 400 -> 800 -> 1600 -> 3200`, `10000 -> 20000`, `100000 -> 200000`) абсолютна похибка падає в `3.9998–4.0003` раза (`O(h^2)`): від `1.4962e-1` при $n=100$ до `3.7405e-8` при $n=200\,000$ (ідентично для `workers = 1, 2, 4` у межах `1.7e-11` машинної похибки підсумовування).
+- **Прискорення, ефективність та розкид вимірювань (`bench_n = 250\,000\,000`, 3 незалежні прогони без профайлера, О2.3)**:
+
+| `workers` | Прогін 1 (с) | Прогін 2 (с) | Прогін 3 (с) | Min (с) | Max (с) | Розкид (с / %) | Медіана (с) | Середнє (с) | $S_{\text{med}}$ ($E_{\text{med}}$) | $S_{\text{mean}}$ ($E_{\text{mean}}$) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `1` | `1.5614` | `1.5296` | `1.4891` | `1.4891` | `1.5614` | `0.0723` (`4.73%`) | `1.5296` | `1.5267` | `1.000` (`1.000`) | `1.000` (`1.000`) |
+| `2` | `0.9056` | `0.8224` | `0.9445` | `0.8224` | `0.9445` | `0.1222` (`13.49%`) | `0.9056` | `0.8908` | `1.689` (`0.845`) | `1.714` (`0.857`) |
+| `4` | `0.5167` | `0.5271` | `0.4918` | `0.4918` | `0.5271` | `0.0353` (`6.83%`) | `0.5167` | `0.5119` | `2.960` (`0.740`) | `2.983` (`0.746`) |
+
+- **Інфраструктурна фаза `spawn + CLR init + IPC` ($n=100$, 3 прогони)**:
+  - `workers=1`: медіана `0.0731 с` (`73.10 мс`, розкид `21.85 мс`), частка `4.78%` ($T_{\text{compute}} \approx 1.4565\text{ с}$).
+  - `workers=2`: медіана `0.0776 с` (`77.57 мс`, розкид `13.71 мс`), частка `8.57%` ($T_{\text{compute}} \approx 0.8280\text{ с}$).
+  - `workers=4`: медіана `0.0725 с` (`72.52 мс`, розкид `10.19 мс`), частка `14.03%` ($T_{\text{compute}} \approx 0.4442\text{ с}$).
+- **Профілювання `dotnet-trace` і порівняння `naive -> composite` (3 прогони без профайлера, $n=250\,000\,000$)**:
+  - `Exclusive CPU` на циклі інтегрування: `98.69%` (`naive`) та `97.23%` (`composite`).
+  - `workers=1`: `naive` `[3.1963, 3.2245, 3.1891]` с (медіана `3.1963 с`, середнє `3.2033 с`, розкид `0.0354 с` / `1.11%`) -> `composite` `[1.5022, 1.4940, 1.4935]` с (медіана `1.4940 с`, середнє `1.4966 с`, розкид `0.0087 с` / `0.58%`) — прискорення `2.139x` за медіаною (`2.140x` за середнім).
+  - `workers=4`: `naive` `[0.9961, 0.9652, 1.0363]` с (медіана `0.9961 с`, середнє `0.9992 с`, розкид `0.0710 с` / `7.13%`) -> `composite` `[0.5002, 0.5489, 0.4547]` с (медіана `0.5002 с`, середнє `0.5013 с`, розкид `0.0942 с` / `18.83%`) — прискорення `1.991x` за медіаною (`1.993x` за середнім) при незмінній точності ($I \approx 798.7606239117$).
+- **Режими пам'яті (`n = 10\,000\,000` у `measure_compute.ps1`, О2.4)**:
+
+| Режим | `workers=1` (час / `abs_err`) | `workers=2` (час / `abs_err`) | `workers=4` (час / `abs_err`) | Висновок |
+| :--- | :---: | :---: | :---: | :--- |
+| `none` | `0.1731 с` / `1.39e-10` | `1.0222 с` / `272.19` (`526.571603`) | `1.0276 с` / `540.96` (`257.803541`) | Втрата ~67.7% суми при $p=4$ |
+| `lock` | `0.1695 с` / `1.39e-10` | `0.2924 с` / `7.21e-11` | `0.6520 с` / `5.78e-11` | Точно, але у 8.32× повільніше за `local` |
+| `local` | `0.1237 с` / `8.75e-12` | `0.1113 с` / `4.38e-11` | `0.0784 с` / `1.66e-11` | Точно і найшвидше без конкуренції |
+
+*(У швидкій перевірці `scripts/verify_all.ps1` при $n = 2\,000\,000$, $p=4$: `none` дає `218` із похибкою `580.76`, `lock` — `0.185 с` із `4.52e-10`, `local` — `0.085 с` із `3.70e-10`.)*
+
+### 5.3 Досліди ЛР3 (Web О3.1–О3.4 і РПО О3.1–О3.4)
+- **Web О3.4 (двократний послідовний запуск у реальному браузері на `:3000`)**: два послідовні натискання кнопки `runWebLab3Scenario()` пройшли по `7/7` перевірок (`401 -> вхід -> 201+GET+PATCH -> 403 -> 404/404 -> staff -> logout/401`), у `finally` скасували створений запис (`HTTP 200`) та відновили сесію `student-1` без жодної помилки консолі.
+- **РПО `DPC_EXECUTION_BACKEND` (`ray` vs `local`)**:
+  - `DPC_EXECUTION_BACKEND=ray`: `GET /metrics` -> `dpc_execution_backend="ray"`, заявка `done` з `worker_id = ray:ray-worker:pid-...`.
+  - `DPC_EXECUTION_BACKEND=local`: `GET /metrics` -> `dpc_execution_backend="local"`, заявка `done` з `worker_id = inproc:app-a` без звернення до Ray-кластера.
+- **РПО О3.2 та О3.4**: при `IN_FLIGHT_LIMIT=2` на пакеті з 6 заявок `max_in_flight_observed = 2`; при увімкненому `FAULTS=on` та прапорці `/faults/after_effect_before_ack` зафіксовано `fault.hit`, автоматичний retry у Ray і ідемпотентний підсумок `dpc_applied_effects = done | delivery_count=2`, `roster_count = 1`, `invariant_holds = true`.
