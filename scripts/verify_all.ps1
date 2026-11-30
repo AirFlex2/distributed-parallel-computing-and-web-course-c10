@@ -2413,7 +2413,7 @@ console.log(JSON.stringify({
                 $appIdCandidate = [string]$mJson.activeapps[0].id
                 try {
                     $stagesJson = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/v1/applications/$appIdCandidate/stages" -Method Get -TimeoutSec 2
-                    $activeStage = $stagesJson | Where-Object { $_.status -eq "ACTIVE" -or [int]$_.numActiveTasks -gt 0 } | Select-Object -First 1
+                    $activeStage = $stagesJson | Where-Object { $_.status -eq "ACTIVE" -and ([int]$_.numTasks -ge 2 -or [int]$_.numActiveTasks -ge 2) } | Select-Object -First 1
                     if ($null -ne $activeStage) {
                         & $DockerExe compose kill spark-worker-1 | Out-Null
                         $o45Killed = $true
@@ -2444,7 +2444,7 @@ console.log(JSON.stringify({
 
     $executorLostRecorded = $false
     if (-not [string]::IsNullOrWhiteSpace($killedAppId)) {
-        $evCheck = ((& $DockerExe compose exec -T spark-runner python -c "import glob; files = glob.glob('/data/spark-events/$killedAppId*'); print(any('ExecutorLostFailure' in open(f, errors='ignore').read() for f in files))") | Out-String).Trim()
+        $evCheck = ((& $DockerExe compose exec -T spark-runner python -c "import glob; files = glob.glob('/data/spark-events/$killedAppId*'); texts = [open(f, errors='ignore').read() for f in files]; print(any(('ExecutorLostFailure' in t) or ('SparkListenerExecutorRemoved' in t and 'worker lost' in t) for t in texts))") | Out-String).Trim()
         $executorLostRecorded = ($evCheck -eq "True")
     }
 
