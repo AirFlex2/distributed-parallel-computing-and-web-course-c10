@@ -111,7 +111,7 @@ public sealed class OutboxPublisherService
                     },
                     cancellationToken);
 
-                if (delivery.Status is PersistenceStatus.Persisted or PersistenceStatus.PossiblyPersisted)
+                if (delivery.Status == PersistenceStatus.Persisted)
                 {
                     publishedIds.Add(evt.EventId);
                     StructuredJsonLogger.LogEvent(_options.InstanceId, "outbox_event_published", new Dictionary<string, object?>

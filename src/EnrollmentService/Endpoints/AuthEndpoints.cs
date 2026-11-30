@@ -41,12 +41,12 @@ public static class AuthEndpoints
             }
 
             await authService.LogoutAsync(webUser!, ctx.RequestAborted);
-            return Results.Ok(new
-            {
-                status = "logged_out",
-                user_id = webUser!.UserId,
-                instance_id = opts.InstanceId
-            });
+            return Results.Ok(new WebLogoutResponseDto(
+                LoggedOut: true,
+                Status: "logged_out",
+                Detail: "Токен Web-сесії відкликано на сервері.",
+                UserId: webUser!.UserId,
+                InstanceId: opts.InstanceId));
         });
 
         // Web ЛР3 (О3.1): Поточний профіль автентифікованого користувача

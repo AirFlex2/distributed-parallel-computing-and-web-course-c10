@@ -11,17 +11,23 @@ public static class DiagnosticsEndpoints
     {
         app.MapGet("/", (ServiceOptions opts) => Results.Ok(new
         {
-            service = "C10 Enrollment Service (Web + DPC, Lab 1)",
+            service = "C10 Enrollment Service (Web + DPC, Labs 1-4)",
             instance_id = opts.InstanceId,
             endpoints = new
             {
                 health = "/health",
                 metrics = "/metrics",
+                auth_login = "/v1/auth/login",
+                auth_logout = "/v1/auth/logout",
+                me = "/v1/me",
                 disciplines = "/v1/disciplines",
                 enrollments = "/v1/enrollments",
+                operations = "/v1/operations/{op}",
                 enrollment_requests = "/v1/enrollment-requests",
                 group_seats = "/v1/group-seats",
-                decanate_roster = "/v1/decanate-roster"
+                decanate_roster = "/v1/decanate-roster",
+                compute = "/v1/compute",
+                reports = "/v1/reports/main"
             },
             client = "http://localhost:3000"
         }));

@@ -92,10 +92,21 @@ components:
   schemas:
     WebLoginRequest:
       type: object
-      required: [login, password]
+      required: [password]
+      anyOf:
+        - required: [login]
+        - required: [username]
       properties:
         login:
           type: string
+          description: Логін користувача (синонім username; наприклад student-1 або staff-1)
+        username:
+          type: string
+          description: Ім'я користувача (синонім login; наприклад student-1 або staff-1)
+        email:
+          type: string
+          format: email
+          description: Електронна пошта користувача (альтернативний ідентифікатор входу)
         password:
           type: string
           format: password
@@ -120,9 +131,11 @@ components:
 
     WebLoginResponse:
       type: object
-      required: [access_token, token_type, expires_in, expires_at, user]
+      required: [access_token, token, token_type, expires_in, expires_at, user]
       properties:
         access_token:
+          type: string
+        token:
           type: string
         token_type:
           type: string
@@ -137,20 +150,47 @@ components:
 
     WebMeResponse:
       type: object
-      required: [authenticated, user]
+      required: [id, username, role, email, full_name, instance_id]
       properties:
-        authenticated:
-          type: boolean
-        user:
-          $ref: "#/components/schemas/WebUserProfile"
+        id:
+          type: string
+        username:
+          type: string
+        role:
+          type: string
+          enum: [user, staff]
+        student_id:
+          type: [string, "null"]
+        email:
+          type: string
+          format: email
+        full_name:
+          type: string
+        max_disciplines:
+          type: [integer, "null"]
+        active_count:
+          type: [integer, "null"]
+        active_ects:
+          type: [number, "null"]
+        max_ects:
+          type: [number, "null"]
+        instance_id:
+          type: string
 
     WebLogoutResponse:
       type: object
-      required: [logged_out, detail]
+      required: [logged_out, status, detail, user_id, instance_id]
       properties:
         logged_out:
           type: boolean
+        status:
+          type: string
+          enum: [logged_out]
         detail:
+          type: string
+        user_id:
+          type: string
+        instance_id:
           type: string
 
     PatchWebEnrollmentRequest:
@@ -929,9 +969,9 @@ paths:
           content:
             application/json:
               example:
-                service: "C10 Enrollment Service (Web + DPC, Lab 1)"
+                service: "C10 Enrollment Service (Web + DPC, Labs 1-4)"
                 instance_id: "app-a"
-                standalone_client: "Запустіть окремий клієнт поза Docker Compose: pwsh client/start_client.ps1 (http://localhost:3000)"
+                client: "http://localhost:3000"
 
   /health:
     get:
@@ -1035,9 +1075,17 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/WebLoginRequest"
-            example:
-              login: "student-1"
-              password: "StudentPass2026!"
+            examples:
+              student_login:
+                summary: Вхід студента за полем login
+                value:
+                  login: "student-1"
+                  password: "StudentPass2026!"
+              staff_username:
+                summary: Вхід працівника деканату за полем username
+                value:
+                  username: "staff-1"
+                  password: "StaffPass2026!"
       responses:
         "200":
           description: Успішний вхід та видача токена
@@ -1046,13 +1094,19 @@ paths:
               schema:
                 $ref: "#/components/schemas/WebLoginResponse"
         "400":
-          description: Некоректне тіло запиту
+          description: Синтаксично некоректний JSON або порожнє тіло запиту
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "401":
           description: Невірний логін або пароль
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Порожні або відсутні облікові дані у валідному JSON
           content:
             application/problem+json:
               schema:
@@ -1076,6 +1130,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/WebLogoutResponse"
+              example:
+                logged_out: true
+                status: "logged_out"
+                detail: "Токен Web-сесії відкликано на сервері."
+                user_id: "student-1"
+                instance_id: "app-a"
         "401":
           description: Відсутній або недійсний токен Web-сесії
           content:
@@ -1101,6 +1161,18 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/WebMeResponse"
+              example:
+                id: "student-1"
+                username: "student-1"
+                role: "user"
+                student_id: "student-1"
+                email: "timur.zinkivskyi@inf.edu.ua"
+                full_name: "Зінківський Тимур Євгенійович (ІТІНФ-23-2)"
+                max_disciplines: 5
+                active_count: 1
+                active_ects: 6.0
+                max_ects: 30.0
+                instance_id: "app-a"
         "401":
           description: Неавторизований запит
           content:

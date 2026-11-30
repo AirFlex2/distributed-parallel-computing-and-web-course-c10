@@ -99,16 +99,16 @@ public sealed class WebAuthService
         WebLoginRequestDto request,
         CancellationToken cancellationToken = default)
     {
-        string? loginRaw = (request.Username ?? request.Login ?? request.UserId)?.Trim();
+        string? loginRaw = (request.Username ?? request.Login ?? request.Email ?? request.UserId)?.Trim();
         string? password = request.Password;
 
         if (string.IsNullOrWhiteSpace(loginRaw) || string.IsNullOrEmpty(password))
         {
             return ServiceResult<WebLoginResponseDto>.Failure(
-                StatusCodes.Status400BadRequest,
+                StatusCodes.Status422UnprocessableEntity,
                 "missing_credentials",
                 "Відсутні облікові дані",
-                "Поля username та password є обов'язковими для входу.");
+                "Поля login (або username) та password є обов'язковими для входу.");
         }
 
         var user = await _authRepo.GetUserByLoginAsync(loginRaw, cancellationToken);

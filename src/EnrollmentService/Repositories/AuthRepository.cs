@@ -37,7 +37,7 @@ public sealed class AuthRepository
         await using var cmd = new NpgsqlCommand(@"
             SELECT id, username, email, full_name, role, password_hash, password_salt, student_id
             FROM web_users
-            WHERE username = @login OR id = @login
+            WHERE username = @login OR id = @login OR LOWER(email) = LOWER(@login)
             LIMIT 1;", conn);
         cmd.Parameters.AddWithValue("login", login);
 

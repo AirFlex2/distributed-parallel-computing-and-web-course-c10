@@ -77,7 +77,10 @@ dpc:
 
 # ==============================================================================
 # Спільний сценарій наскрізної перевірки взаємодії двох контурів (Scenario)
-# Наскрізна передача ідентифікатора та стану між Web та DPC (тема C10, joint/README.md)
+# Наскрізна передача ідентифікатора та стану між Web та DPC (тема C10, joint/README.md).
+# Працює одразу після штатного `docker compose up -d --build` (без виклику закритого /v1/admin/reset)
+# на виділеній групі DISC-AI-02, яка не перетинається з навантажувальними тестами DISC-WEB-01 / DISC-DPC-01.
+# За замовчуванням external-sim має SIM_REJECT_SHARE=0.10 за карткою теми C10 (для гарантованого позитивного прогону: SIM_REJECT_SHARE=0).
 # ==============================================================================
 scenario:
   - name: web-create
@@ -86,7 +89,7 @@ scenario:
     method: POST
     path: /v1/enrollments
     body:
-      group_id: DISC-DPC-01
+      group_id: DISC-AI-02
     idempotent: true
     status: 201
     save: enrollment
@@ -107,6 +110,15 @@ scenario:
     expect:
       id: "{operation}"
       status: succeeded
+    wait: 60
+  - name: dpc-result
+    part: dpc
+    method: GET
+    path: "/v1/enrollment-requests/{operation}"
+    status: 200
+    expect:
+      status: done
+      recorded_in_roster: true
     wait: 60
   - name: web-result
     part: web

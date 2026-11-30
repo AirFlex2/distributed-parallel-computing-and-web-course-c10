@@ -45,12 +45,23 @@ public sealed class WebLoginRequestDto
     [JsonPropertyName("login")]
     public string? Login { get; set; }
 
+    [JsonPropertyName("email")]
+    public string? Email { get; set; }
+
     [JsonPropertyName("user_id")]
     public string? UserId { get; set; }
 
     [JsonPropertyName("password")]
     public string? Password { get; set; }
 }
+
+public sealed record WebLogoutResponseDto(
+    [property: JsonPropertyName("logged_out")] bool LoggedOut,
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("detail")] string Detail,
+    [property: JsonPropertyName("user_id")] string UserId,
+    [property: JsonPropertyName("instance_id")] string InstanceId
+);
 
 public sealed record WebUserProfileDto(
     [property: JsonPropertyName("id")] string Id,

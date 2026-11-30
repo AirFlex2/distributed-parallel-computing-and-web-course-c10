@@ -361,7 +361,10 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
-/1_10 (1).docx
+
+# Local environment overrides (template is tracked in .env.example)
+.env
+!.env.example
 
 # Generated Apache Spark Parquet datasets, event logs, reports, and transient fault flags (ЛР4)
 /data/spark/

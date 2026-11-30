@@ -14,6 +14,8 @@ import io
 import json
 import os
 import statistics
+import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -292,7 +294,29 @@ def main() -> None:
                 }
             )
 
-        ui_metrics = fetch_spark_ui_metrics(os.environ.get("SPARK_UI_URL", "http://127.0.0.1:4040"))
+        ui_url = os.environ.get("SPARK_UI_URL", "http://127.0.0.1:4040")
+        ui_metrics = fetch_spark_ui_metrics(ui_url)
+
+        spark_stages_output = ""
+        stages_script = Path("/tools/spark_stages.py")
+        if not stages_script.is_file():
+            candidate = Path(__file__).resolve().parents[2] / "tools" / "spark_stages.py"
+            if candidate.is_file():
+                stages_script = candidate
+        if stages_script.is_file():
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(stages_script), ui_url, "--app", spark.sparkContext.applicationId],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                spark_stages_output = proc.stdout.strip()
+                if spark_stages_output:
+                    (out_dir / "_spark_stages.txt").write_text(spark_stages_output + "\n", encoding="utf-8")
+            except Exception:
+                spark_stages_output = ""
 
         summary = {
             "mode": args.mode,
@@ -305,6 +329,7 @@ def main() -> None:
             "rows": unified_rows,
             "plan": full_plan,
             "stage_metrics": ui_metrics,
+            "spark_stages_output": spark_stages_output,
         }
         (out_dir / "summary.json").write_text(
             json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"

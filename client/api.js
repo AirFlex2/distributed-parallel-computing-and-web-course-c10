@@ -1267,13 +1267,13 @@ async function testCorruptedCursor() {
 }
 
 // Автотест граничних правил Д1.1 та Д1.5:
-// 1. Часове вікно [opens_at, closes_at): запит поза вікном -> 409 Conflict
-// 2. Ліміт ЄКТС: сума 30.0 -> 201 Created, сума 30.5 -> 409 Conflict
+// 1. Часове вікно [opens_at, closes_at): запит поза вікном -> 422 Unprocessable Content (enrollment_window_closed)
+// 2. Ліміт ЄКТС: сума 30.0 -> 201 Created, сума 30.5 -> 422 Unprocessable Content (ects_limit_exceeded)
 async function runWebBoundaryTests() {
     appendWebOpLog(`=== Старт автотесту граничних умов Д1.1 та Д1.5 ===`);
-    appendWebOpLog(`1. Перевірка вікна запису: спроба запису в DISC-WINDOW-TEST поза вікном -> 409 Conflict...`);
+    appendWebOpLog(`1. Перевірка вікна запису: спроба запису в DISC-WINDOW-TEST поза вікном -> 422 Unprocessable Content...`);
     await createWebEnrollment('DISC-WINDOW-TEST', 'student-2');
-    appendWebOpLog(`2. Перевірка ліміту ЄКТС: студент із 20.0 ЄКТС пробує 10.5 ЄКТС (20.0 + 10.5 = 30.5 > 30.0 -> 409 Conflict)...`);
+    appendWebOpLog(`2. Перевірка ліміту ЄКТС: студент із 20.0 ЄКТС пробує 10.5 ЄКТС (20.0 + 10.5 = 30.5 > 30.0 -> 422 Unprocessable Content)...`);
     await createWebEnrollment('DISC-ECTS-10-5-G1', 'student-ects-20');
     appendWebOpLog(`3. Перевірка ліміту ЄКТС: студент із 20.0 ЄКТС записується на 10.0 ЄКТС (20.0 + 10.0 = 30.0 <= 30.0 -> 201 Created)...`);
     await createWebEnrollment('DISC-ECTS-10-G1', 'student-ects-20');
@@ -1320,14 +1320,42 @@ async function runWebProblemDetailsTests() {
     const bStatusBody = await resStatusBody.json().catch(() => ({}));
     appendWebOpLog(`[Тест 422 status у тілі] Статус=${resStatusBody.status}, error_code="${bStatusBody.error_code}"`);
 
-    // 4. 422 Unprocessable Entity (порожній group_id)
+    // 4. 422 Unprocessable Entity (порожній group_id та перевищення ліміту K дисциплін у student-limit-max)
     await createWebEnrollment('   ');
+    await createWebEnrollment('DISC-DB-01', 'student-limit-max');
 
     // 5. 404 Not Found (неіснуюча група)
     await createWebEnrollment('DISC-DOES-NOT-EXIST-999');
 
-    // 6. 409 Conflict (перевищення ліміту K дисциплін у student-limit-max)
-    await createWebEnrollment('DISC-DB-01', 'student-limit-max');
+    // 6. 409 Conflict (вичерпання останнього місця в групі DISC-ONE-SEAT -> group_full)
+    let tempHoldId = null;
+    let s2Token = '';
+    try {
+        const loginS2 = await loginWebUser('student-2', getDemoPasswordForLogin('student-2'), { silent: true, skipRefresh: true });
+        s2Token = loginS2.body?.access_token || '';
+        if (s2Token) {
+            const h2 = getWebAuthHeaders(null, s2Token);
+            h2['Idempotency-Key'] = generateWebIdempotencyKey();
+            const holdRes = await fetch(`${getApiBase()}/v1/enrollments`, {
+                method: 'POST',
+                headers: h2,
+                body: JSON.stringify({ group_id: 'DISC-ONE-SEAT' })
+            });
+            if (holdRes.status === 201) {
+                const holdBody = await holdRes.json().catch(() => ({}));
+                tempHoldId = holdBody.id || null;
+            }
+        }
+        await createWebEnrollment('DISC-ONE-SEAT', 'student-3');
+    } finally {
+        if (tempHoldId && s2Token) {
+            await fetch(`${getApiBase()}/v1/enrollments/${tempHoldId}/cancel`, {
+                method: 'POST',
+                headers: getWebAuthHeaders(null, s2Token),
+                body: JSON.stringify({ reason: 'Очищення після демонстрації 409 group_full' })
+            }).catch(() => null);
+        }
+    }
 
     await loginWebUser('student-1', getDemoPasswordForLogin('student-1'), { silent: true });
 }

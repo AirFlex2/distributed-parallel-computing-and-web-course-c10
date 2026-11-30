@@ -192,7 +192,7 @@ function Restart-AppWithConfig([string]$engine, [string]$model) {
     return $false
 }
 
-Write-Header "СТАРТ КОМПЛЕКСНОЇ ПЕРЕВІРКИ ЛР1–ЛР3 (Тема С10: Web + РПО)"
+Write-Header "СТАРТ КОМПЛЕКСНОЇ ПЕРЕВІРКИ ЛР1–ЛР4 (Тема С10: Web + РПО)"
 Write-Info "Цільовий сервіс (через балансувальник Nginx): $BaseUrl"
 
 # Перевірка доступності демона Docker
@@ -203,14 +203,19 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-# Запуск усіх модульних, інтеграційних та E2E-тестів xUnit.
-Write-Info "Підготовка бази даних: запуск контейнера PostgreSQL..."
-& $DockerExe compose up -d postgres 2>&1 | Out-Null
-for ($waitPg = 0; $waitPg -lt 30; $waitPg++) {
-    Start-Sleep -Milliseconds 400
+# Запуск усіх модульних, інтеграційних та E2E-тестів xUnit (включно з залежностями ЛР4: Postgres, Kafka, external-sim, Spark).
+Write-Info "Підготовка бази даних та залежностей ЛР4 для xUnit-тестів..."
+& $DockerExe compose up -d postgres broker broker-init external-sim spark-master spark-worker-1 spark-worker-2 spark-runner 2>&1 | Out-Null
+for ($waitPg = 0; $waitPg -lt 45; $waitPg++) {
+    Start-Sleep -Milliseconds 500
     try {
         $null = & $DockerExe compose exec -T postgres pg_isready -U dpc_user -d dpc_c10 2>&1
-        if ($LASTEXITCODE -eq 0) { break }
+        $pgOk = ($LASTEXITCODE -eq 0)
+        $simOk = $false
+        $sprkOk = $false
+        try { $simOk = ((Invoke-RestMethod -Uri "http://127.0.0.1:8090/health" -TimeoutSec 2).status -eq "ok") } catch {}
+        try { $sprkOk = ((Invoke-RestMethod -Uri "http://127.0.0.1:8095/health" -TimeoutSec 2).status -eq "ok") } catch {}
+        if ($pgOk -and $simOk -and $sprkOk) { break }
     } catch { }
 }
 
@@ -1882,64 +1887,58 @@ console.log(JSON.stringify({
     $null = Invoke-RestMethod -Uri "http://127.0.0.1:8090/admin/reset" -Method Post
     $script:WebTokenCache.Clear()
 
-    # 15.1 Web О4.1–О4.3: outbox_events, 202 + Location + Retry-After, ідемпотентність між app-a/app-b, 404 чужому користувачу, external-sim та notifications
+    # 15.1 Web О4.1–О4.3 і наскрізний сценарій checks.yaml (SIM_REJECT_SHARE=0 для детермінованого успіху + перевірка dpc-result)
+    $env:SIM_REJECT_SHARE = "0"
+    & $DockerExe compose up -d --force-recreate external-sim | Out-Null
+    Remove-Item Env:SIM_REJECT_SHARE -ErrorAction SilentlyContinue
+    for ($esw = 0; $esw -lt 30; $esw++) {
+        Start-Sleep -Milliseconds 250
+        try {
+            $esh = Invoke-RestMethod -Uri "http://127.0.0.1:8090/health" -Method Get -TimeoutSec 2
+            if ($esh.status -eq "ok") { break }
+        } catch {}
+    }
+
     $w4TokS2 = Get-WebToken "student-2"
-    $w4SuccessStudent = $null
-    $w4Tok = $null
-    $w4EnrId = $null
-    $w4OpId = $null
+    $w4SuccessStudent = "student-web-o21-490"
+    $w4Tok = Get-WebToken $w4SuccessStudent
+    $candEnr = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $w4Tok"; "Idempotency-Key" = "lr4-enr-$w4SuccessStudent-$([guid]::NewGuid().ToString('N'))" } -Body '{"group_id":"DISC-WEB-01"}'
+    $w4EnrId = [string]$candEnr.id
+
+    # Перевіряємо outbox-подію enrollment.created та публікацію в Kafka
+    $outboxPublished = $false
+    for ($ow = 0; $ow -lt 25; $ow++) {
+        Start-Sleep -Milliseconds 200
+        $obCnt = ((& $DockerExe compose exec -e PGPASSWORD=dpc_password -T postgres psql -U dpc_user -d dpc_c10 -t -A -c "SELECT COUNT(*) FROM outbox_events WHERE event_type = 'enrollment.created' AND entity_id = '$w4EnrId' AND published_at IS NOT NULL;") | Out-String).Trim()
+        if ([int]$obCnt -ge 1) {
+            $outboxPublished = $true
+            break
+        }
+    }
+    if (-not $outboxPublished) {
+        Write-Fail "Помилка Web О4.1: outbox_events.published_at не заповнився для enrollment.created ($w4EnrId)."
+    }
+
+    $regKey15 = "lr4-reg-$w4SuccessStudent-$([guid]::NewGuid().ToString('N'))"
+    $regRes15 = Invoke-WebRequest -Uri "http://localhost:8001/v1/enrollments/$w4EnrId/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $w4Tok"; "Idempotency-Key" = $regKey15 } -SkipHttpErrorCheck
+    $regBody15 = (Get-ResponseText $regRes15) | ConvertFrom-Json
+    $regLoc15 = [string]($regRes15.Headers["Location"] | Select-Object -First 1)
+    $regRetryAfter15 = [string]($regRes15.Headers["Retry-After"] | Select-Object -First 1)
+    $w4OpId = [string]$regBody15.id
+
+    # Повтор із тим самим Idempotency-Key через app-b має повернути ту саму операцію
+    $regRepeat15 = Invoke-RestMethod -Uri "http://localhost:8002/v1/enrollments/$w4EnrId/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $w4Tok"; "Idempotency-Key" = $regKey15 }
+    $foreignOp15 = Invoke-WebRequest -Uri "$BaseUrl/v1/operations/$w4OpId" -Method Get -Headers @{ "Authorization" = "Bearer $w4TokS2" } -SkipHttpErrorCheck
+
+    if ([int]$regRes15.StatusCode -ne 202 -or $regLoc15 -ne "/v1/operations/$w4OpId" -or [int]$regRetryAfter15 -lt 1 -or [string]$regRepeat15.id -ne $w4OpId -or [int]$foreignOp15.StatusCode -ne 404) {
+        Write-Fail "Помилка Web О4.1/О4.2: status=$([int]$regRes15.StatusCode), Location=$regLoc15, RetryAfter=$regRetryAfter15, repeatId=$($regRepeat15.id), foreign=$([int]$foreignOp15.StatusCode)"
+    }
+
     $w4OpFinal = $null
-
-    foreach ($candSt in @("student-web-o21-490", "student-web-o21-491", "student-web-o21-492", "student-web-o21-493", "student-web-o21-494")) {
-        $candTok = Get-WebToken $candSt
-        $candEnr = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $candTok"; "Idempotency-Key" = "lr4-enr-$candSt-$([guid]::NewGuid().ToString('N'))" } -Body '{"group_id":"DISC-WEB-01"}'
-        $candEnrId = [string]$candEnr.id
-
-        # Перевіряємо outbox-подію enrollment.created та публікацію в Kafka
-        $outboxPublished = $false
-        for ($ow = 0; $ow -lt 25; $ow++) {
-            Start-Sleep -Milliseconds 200
-            $obCnt = ((& $DockerExe compose exec -e PGPASSWORD=dpc_password -T postgres psql -U dpc_user -d dpc_c10 -t -A -c "SELECT COUNT(*) FROM outbox_events WHERE event_type = 'enrollment.created' AND entity_id = '$candEnrId' AND published_at IS NOT NULL;") | Out-String).Trim()
-            if ([int]$obCnt -ge 1) {
-                $outboxPublished = $true
-                break
-            }
-        }
-        if (-not $outboxPublished) {
-            Write-Fail "Помилка Web О4.1: outbox_events.published_at не заповнився для enrollment.created ($candEnrId)."
-            break
-        }
-
-        $regKey15 = "lr4-reg-$candSt-$([guid]::NewGuid().ToString('N'))"
-        $regRes15 = Invoke-WebRequest -Uri "http://localhost:8001/v1/enrollments/$candEnrId/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $candTok"; "Idempotency-Key" = $regKey15 } -SkipHttpErrorCheck
-        $regBody15 = (Get-ResponseText $regRes15) | ConvertFrom-Json
-        $regLoc15 = [string]($regRes15.Headers["Location"] | Select-Object -First 1)
-        $regRetryAfter15 = [string]($regRes15.Headers["Retry-After"] | Select-Object -First 1)
-        $candOpId = [string]$regBody15.id
-
-        # Повтор із тим самим Idempotency-Key через app-b має повернути ту саму операцію
-        $regRepeat15 = Invoke-RestMethod -Uri "http://localhost:8002/v1/enrollments/$candEnrId/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $candTok"; "Idempotency-Key" = $regKey15 }
-        $foreignOp15 = Invoke-WebRequest -Uri "$BaseUrl/v1/operations/$candOpId" -Method Get -Headers @{ "Authorization" = "Bearer $w4TokS2" } -SkipHttpErrorCheck
-
-        if ([int]$regRes15.StatusCode -ne 202 -or $regLoc15 -ne "/v1/operations/$candOpId" -or [int]$regRetryAfter15 -lt 1 -or [string]$regRepeat15.id -ne $candOpId -or [int]$foreignOp15.StatusCode -ne 404) {
-            Write-Fail "Помилка Web О4.2: status=$([int]$regRes15.StatusCode), Location=$regLoc15, RetryAfter=$regRetryAfter15, repeatId=$($regRepeat15.id), foreign=$([int]$foreignOp15.StatusCode)"
-            break
-        }
-
-        $candFinal = $null
-        for ($ow = 0; $ow -lt 80; $ow++) {
-            Start-Sleep -Milliseconds 250
-            $candFinal = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$candOpId" -Method Get -Headers @{ "Authorization" = "Bearer $candTok" }
-            if ($candFinal.status -in @("succeeded", "failed")) { break }
-        }
-        if ($null -ne $candFinal -and $candFinal.status -eq "succeeded") {
-            $w4SuccessStudent = $candSt
-            $w4Tok = $candTok
-            $w4EnrId = $candEnrId
-            $w4OpId = $candOpId
-            $w4OpFinal = $candFinal
-            break
-        }
+    for ($ow = 0; $ow -lt 80; $ow++) {
+        Start-Sleep -Milliseconds 250
+        $w4OpFinal = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$w4OpId" -Method Get -Headers @{ "Authorization" = "Bearer $w4Tok" }
+        if ($w4OpFinal.status -in @("succeeded", "failed")) { break }
     }
 
     function Get-SimKeyState([string]$simKey) {
@@ -1955,18 +1954,54 @@ console.log(JSON.stringify({
         }
     }
 
-    if ($null -ne $w4OpFinal) {
+    $dpcJointChk = $null
+    if ($null -ne $w4OpFinal -and $w4OpFinal.status -eq "succeeded") {
+        $dpcJointChk = Invoke-RestMethod -Uri "http://localhost:8000/v1/enrollment-requests/$w4OpId" -Method Get -Headers $Headers
         $enrFinal15 = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$w4EnrId" -Method Get -Headers @{ "Authorization" = "Bearer $w4Tok" }
         $dbCounts15 = ((& $DockerExe compose exec -e PGPASSWORD=dpc_password -T postgres psql -U dpc_user -d dpc_c10 -t -A -c "SELECT (SELECT COUNT(*) FROM decanate_roster WHERE enrollment_id = '$w4EnrId')::text || '|' || (SELECT COUNT(*) FROM notifications WHERE student_id = '$w4SuccessStudent' AND operation_id = '$w4OpId' AND kind = 'registration.succeeded')::text || '|' || (SELECT COUNT(*) FROM processed_messages)::text;") | Out-String).Trim()
         $sim15 = Get-SimKeyState $w4OpId
 
-        if ($enrFinal15.status -eq "confirmed" -and $dbCounts15 -match '^1\|1\|([1-9]\d*)$' -and $sim15.effects -eq 1 -and $sim15.result -eq "accepted") {
-            Write-Pass "Web О4.1–О4.3: Outbox->Kafka->external-sim->confirmed (student=$w4SuccessStudent, op=$w4OpId, Location=/v1/operations/$w4OpId, Retry-After>=1, foreign=404, sim_effects=1, db='$dbCounts15')."
+        if ($enrFinal15.status -eq "confirmed" -and $dpcJointChk.status -eq "done" -and $dpcJointChk.recorded_in_roster -eq $true -and $dbCounts15 -match '^1\|1\|([1-9]\d*)$' -and $sim15.effects -eq 1 -and $sim15.result -eq "accepted") {
+            Write-Pass "Web О4.1–О4.3 + checks.yaml scenario (SIM_REJECT_SHARE=0): Outbox->Kafka->external-sim->dpc-result(done, recorded_in_roster=true)->confirmed (op=$w4OpId, Location=/v1/operations/$w4OpId, Retry-After>=1, foreign=404, sim_effects=1, db='$dbCounts15')."
         } else {
-            Write-Fail "Помилка Web О4.3: enrStatus=$($enrFinal15.status), dbCounts='$dbCounts15', simEffects=$($sim15.effects), simResult=$($sim15.result)"
+            Write-Fail "Помилка Web О4.3: op=$($w4OpFinal.status), dpcStatus=$($dpcJointChk.status)/roster=$($dpcJointChk.recorded_in_roster), enrStatus=$($enrFinal15.status), dbCounts='$dbCounts15', simEffects=$($sim15.effects), simResult=$($sim15.result)"
         }
     } else {
-        Write-Fail "Не вдалося отримати succeeded для Web О4.1–О4.3 після 5 спроб."
+        Write-Fail "Очікувався детермінований succeeded при SIM_REJECT_SHARE=0 для Web О4.1–О4.3, отримано: $($w4OpFinal.status)"
+    }
+
+    # Повторюваний прогін точного сценарію checks.yaml (student-1 + DISC-AI-02) 2 рази поспіль із новим Idempotency-Key без ручного втручання
+    $scTokS1 = Get-WebToken "student-1"
+    for ($scRun = 1; $scRun -le 2; $scRun++) {
+        $null = Invoke-RestMethod -Uri "$BaseUrl/v1/admin/reset?unsafeMode=false" -Method Post -Headers $Headers
+        $scEnrRes = Invoke-WebRequest -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $scTokS1"; "Idempotency-Key" = "checks-sc-$scRun-e-$([guid]::NewGuid().ToString('N'))" } -Body '{"group_id":"DISC-AI-02"}' -SkipHttpErrorCheck
+        $scEnrBody = (Get-ResponseText $scEnrRes) | ConvertFrom-Json
+        $scEnrId = [string]$scEnrBody.id
+        $scRegRes = Invoke-WebRequest -Uri "$BaseUrl/v1/enrollments/$scEnrId/registrations" -Method Post -Headers @{ "Authorization" = "Bearer $scTokS1"; "Idempotency-Key" = "checks-sc-$scRun-r-$([guid]::NewGuid().ToString('N'))" } -SkipHttpErrorCheck
+        $scOpId = [string]((Get-ResponseText $scRegRes) | ConvertFrom-Json).id
+        $scOpSt = $null
+        for ($ow = 0; $ow -lt 80; $ow++) {
+            Start-Sleep -Milliseconds 250
+            $scOpSt = Invoke-RestMethod -Uri "$BaseUrl/v1/operations/$scOpId" -Method Get -Headers @{ "Authorization" = "Bearer $scTokS1" }
+            if ($scOpSt.status -in @("succeeded", "failed")) { break }
+        }
+        $scDpc = Invoke-RestMethod -Uri "http://localhost:8000/v1/enrollment-requests/$scOpId" -Method Get -Headers $Headers
+        $scEnrFinal = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$scEnrId" -Method Get -Headers @{ "Authorization" = "Bearer $scTokS1" }
+        if ([int]$scEnrRes.StatusCode -eq 201 -and [int]$scRegRes.StatusCode -eq 202 -and $scOpSt.status -eq "succeeded" -and $scDpc.status -eq "done" -and $scDpc.recorded_in_roster -eq $true -and $scEnrFinal.status -eq "confirmed") {
+            Write-Pass "checks.yaml scenario (прогін $scRun/2, student-1 + DISC-AI-02): 201 -> 202 -> succeeded -> done/roster -> confirmed."
+        } else {
+            Write-Fail "Помилка checks.yaml scenario (прогін $scRun/2): enr=$([int]$scEnrRes.StatusCode), reg=$([int]$scRegRes.StatusCode), op=$($scOpSt.status), dpc=$($scDpc.status)/$($scDpc.recorded_in_roster), final=$($scEnrFinal.status)"
+        }
+    }
+
+    # Повертаємо типову конфігурацію external-sim (SIM_REJECT_SHARE=0.10) для дослідів 15.2 (503/збої/відмова)
+    & $DockerExe compose up -d --force-recreate external-sim | Out-Null
+    for ($esw = 0; $esw -lt 30; $esw++) {
+        Start-Sleep -Milliseconds 250
+        try {
+            $esh2 = Invoke-RestMethod -Uri "http://127.0.0.1:8090/health" -Method Get -TimeoutSec 2
+            if ($esh2.status -eq "ok") { break }
+        } catch {}
     }
 
     # 15.2 Web О4.4: Тимчасова 503, контрольовані збої publisher_before_send (на registration.requested) та after_external_before_commit із суворою перевіркою succeeded, та окрема предметна відмова
@@ -2080,6 +2115,8 @@ console.log(JSON.stringify({
     # 15.2.d Окрема перевірка предметної відмови (rejected -> failed, sim.effects=0, roster=0, notif.failed=1, enrollment=held)
     $rejSample = $null
     foreach ($batchStart in @(410, 422, 434)) {
+        $null = Invoke-RestMethod -Uri "$BaseUrl/v1/admin/reset?unsafeMode=false" -Method Post -Headers $Headers
+        $script:WebTokenCache.Clear()
         $batchCandidates = @()
         for ($idx = $batchStart; $idx -lt ($batchStart + 12); $idx++) {
             $stName = "student-web-o21-$idx"
@@ -2230,10 +2267,10 @@ console.log(JSON.stringify({
     $hasControlManifest = $(& $DockerExe compose exec -T spark-runner test -f /data/datasets/control/manifest.json 2>&1 | Out-Null; $LASTEXITCODE -eq 0)
     $hasMainManifest = $(& $DockerExe compose exec -T spark-runner test -f /data/datasets/main/manifest.json 2>&1 | Out-Null; $LASTEXITCODE -eq 0)
     if (-not $hasControlManifest) {
-        $null = & $DockerExe compose exec -T spark-runner python /app/tools/generate_parquet.py --preset control --out /data/datasets/control
+        $null = & $DockerExe compose exec -T spark-runner python /tools/generate_parquet.py --preset control --out /data/datasets/control
     }
     if (-not $hasMainManifest) {
-        $null = & $DockerExe compose exec -T spark-runner python /app/tools/generate_parquet.py --preset main --rows 2000000 --hot-share 0.4 --seed 42 --parts 16 --out /data/datasets/main
+        $null = & $DockerExe compose exec -T spark-runner python /tools/generate_parquet.py --preset main --rows 2000000 --hot-share 0.4 --seed 42 --parts 16 --out /data/datasets/main
     }
     $ctrlManifest = ((& $DockerExe compose exec -T spark-runner cat /data/datasets/control/manifest.json) | Out-String) | ConvertFrom-Json
     $mainManifest = ((& $DockerExe compose exec -T spark-runner cat /data/datasets/main/manifest.json) | Out-String) | ConvertFrom-Json
@@ -2259,7 +2296,7 @@ console.log(JSON.stringify({
         return $diffs
     }
 
-    # 16.2 Контрольний і основний набір: baseline vs salting + звірка з reference + 409 при повторному refresh
+    # 16.2 Контрольний і основний набір: baseline vs salting + звірка з еталоном + tools/spark_stages.py на main (О4.2–О4.4)
     foreach ($modeTest in @(
         @{ ds = "control"; mode = "baseline"; parts = 4; salt = 4 },
         @{ ds = "control"; mode = "salting";  parts = 4; salt = 4 }
@@ -2276,10 +2313,90 @@ console.log(JSON.stringify({
         $hasPlanOperators = ($rep16.job.plan -match 'Exchange') -and ($rep16.job.plan -match 'HashAggregate')
         $hasSaltOperator = ($modeTest.mode -ne "salting") -or ($rep16.job.plan -match 'Generate')
         if ($rep16.job.state -eq "done" -and $diffs16 -eq 0 -and $hasPlanOperators -and $hasSaltOperator -and $rep16.rows.Count -eq $ref16.rows.Count) {
-            Write-Pass "РПО О4.2–О4.4 ($($modeTest.ds)/$($modeTest.mode)): state=done, run_id=$($trig16.run_id), rows=$($rep16.rows.Count), diffs=$diffs16, duration=$($rep16.job.duration_ms) мс."
+            Write-Pass "РПО О4.2–О4.3 ($($modeTest.ds)/$($modeTest.mode)): state=done, run_id=$($trig16.run_id), rows=$($rep16.rows.Count), diffs=$diffs16, duration=$($rep16.job.duration_ms) мс."
         } else {
-            Write-Fail "Помилка РПО О4.2–О4.4 ($($modeTest.ds)/$($modeTest.mode)): state=$($rep16.job.state), diffs=$diffs16, planOk=$hasPlanOperators/$hasSaltOperator"
+            Write-Fail "Помилка РПО О4.2–О4.3 ($($modeTest.ds)/$($modeTest.mode)): state=$($rep16.job.state), diffs=$diffs16, planOk=$hasPlanOperators/$hasSaltOperator"
         }
+    }
+
+    function Parse-SparkStagesJoinRow([string]$stagesText) {
+        foreach ($line in ($stagesText -split "`r?`n")) {
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^\d+\s+\d+\s+16\s+') {
+                $parts = $trimmed -split '\s+'
+                $maxRec = [long]$parts[7]
+                $medRec = [double]$parts[8]
+                if ($maxRec -gt 1000) {
+                    return [pscustomobject]@{
+                        stageId  = [int]$parts[0]
+                        tasks    = [int]$parts[2]
+                        minMs    = [int]$parts[3]
+                        medMs    = [int]$parts[4]
+                        maxMs    = [int]$parts[5]
+                        durRatio = [double]$parts[6]
+                        maxRec   = $maxRec
+                        medRec   = $medRec
+                        recRatio = if ($medRec -gt 0) { [Math]::Round($maxRec / $medRec, 2) } else { 0.0 }
+                    }
+                }
+            }
+        }
+        return $null
+    }
+
+    function Sum-SparkShuffleBytes($reportObj) {
+        $shufR = [double]0
+        $shufW = [double]0
+        if ($null -ne $reportObj.job.stage_metrics -and $null -ne $reportObj.job.stage_metrics.stages) {
+            foreach ($s in $reportObj.job.stage_metrics.stages) {
+                $shufR += [double]$s.shuffle_read_bytes
+                $shufW += [double]$s.shuffle_write_bytes
+            }
+        }
+        return [pscustomobject]@{ readBytes = [long]$shufR; writeBytes = [long]$shufW }
+    }
+
+    # Відтворюваний дослід РПО О4.4 на main (2 000 000 рядків): baseline vs salting + tools/spark_stages.py
+    $refMainO44 = Invoke-RestMethod -Uri "$dpcBaseUrl/v1/reports/main/reference?dataset=main" -Method Get -Headers $Headers
+    $o44Stats = @{}
+    foreach ($o44Mode in @("baseline", "salting")) {
+        $trigO44 = Invoke-RestMethod -Uri "$dpcBaseUrl/v1/reports/main/refresh" -Method Post -Headers $Headers -ContentType "application/json" -Body (@{ dataset = "main"; mode = $o44Mode; partitions = 16; salt_buckets = 8 } | ConvertTo-Json)
+        $repO44 = $null
+        for ($sw = 0; $sw -lt 160; $sw++) {
+            Start-Sleep -Milliseconds 500
+            $repO44 = Invoke-RestMethod -Uri "$dpcBaseUrl/v1/reports/main" -Method Get -Headers $Headers
+            if ($repO44.job.state -in @("done", "failed")) { break }
+        }
+        $diffsO44 = if ($null -ne $repO44 -and $repO44.job.state -eq "done") { Compare-SparkRowsWithReference $repO44.rows $refMainO44.rows } else { 9999 }
+        $sparkJobIdO44 = [string]$repO44.job.spark_job_id
+        $stagesTextO44 = ((& $DockerExe compose exec -T spark-runner cat "/data/reports/$sparkJobIdO44/_spark_stages.txt" 2>$null) | Out-String).Trim()
+        $joinRowO44 = Parse-SparkStagesJoinRow $stagesTextO44
+        $shufO44 = Sum-SparkShuffleBytes $repO44
+        $hasSaltPlan = ($o44Mode -ne "salting") -or ($repO44.job.plan -match 'Generate')
+        $o44Stats[$o44Mode] = [pscustomobject]@{
+            runId      = [string]$trigO44.run_id
+            state      = [string]$repO44.job.state
+            durationMs = [double]$repO44.job.duration_ms
+            diffs      = $diffsO44
+            hasPlan    = ($repO44.job.plan -match 'Exchange') -and ($repO44.job.plan -match 'HashAggregate') -and $hasSaltPlan
+            stagesTxt  = $stagesTextO44
+            joinRow    = $joinRowO44
+            shuffle    = $shufO44
+        }
+    }
+
+    $bO44 = $o44Stats["baseline"]
+    $sO44 = $o44Stats["salting"]
+    $bStagesOk = ($bO44.stagesTxt -match 'application app-') -and ($null -ne $bO44.joinRow)
+    $sStagesOk = ($sO44.stagesTxt -match 'application app-') -and ($null -ne $sO44.joinRow)
+    $skewReduced = $bStagesOk -and $sStagesOk -and ($bO44.joinRow.maxRec -ge 800000) -and ($bO44.joinRow.recRatio -ge 5.0) -and ($sO44.joinRow.maxRec -lt ($bO44.joinRow.maxRec / 2)) -and ($sO44.joinRow.recRatio -lt ($bO44.joinRow.recRatio / 2))
+
+    if ($bO44.state -eq "done" -and $sO44.state -eq "done" -and $bO44.diffs -eq 0 -and $sO44.diffs -eq 0 -and $bO44.hasPlan -and $sO44.hasPlan -and $skewReduced) {
+        Write-Pass ("РПО О4.4 (main 2M, baseline vs salting, tools/spark_stages.py): diffs=0/0; " +
+            "baseline=$($bO44.durationMs)мс [Stage $($bO44.joinRow.stageId): min/med/max=$($bO44.joinRow.minMs)/$($bO44.joinRow.medMs)/$($bO44.joinRow.maxMs)мс, max_rec=$($bO44.joinRow.maxRec), rec_skew=$($bO44.joinRow.recRatio)x, shufR=$($bO44.shuffle.readBytes), shufW=$($bO44.shuffle.writeBytes)] -> " +
+            "salting=$($sO44.durationMs)мс [Stage $($sO44.joinRow.stageId): min/med/max=$($sO44.joinRow.minMs)/$($sO44.joinRow.medMs)/$($sO44.joinRow.maxMs)мс, max_rec=$($sO44.joinRow.maxRec), rec_skew=$($sO44.joinRow.recRatio)x, shufR=$($sO44.shuffle.readBytes), shufW=$($sO44.shuffle.writeBytes)].")
+    } else {
+        Write-Fail "Помилка РПО О4.4 (main): base=($($bO44.state)/diffs=$($bO44.diffs)/plan=$($bO44.hasPlan)/stages=$bStagesOk/maxRec=$($bO44.joinRow.maxRec)/ratio=$($bO44.joinRow.recRatio)), salt=($($sO44.state)/diffs=$($sO44.diffs)/plan=$($sO44.hasPlan)/stages=$sStagesOk/maxRec=$($sO44.joinRow.maxRec)/ratio=$($sO44.joinRow.recRatio))"
     }
 
     # 16.3 РПО О4.5: Відмовостійкість Spark під навантаженням (зупинка spark-worker-1 під час активної стадії і підтвердження ExecutorLostFailure)
@@ -2341,8 +2458,9 @@ console.log(JSON.stringify({
 } finally {
     Stop-SpawnedClientServer
     Remove-Item (Join-Path $RepoRoot "faults/*") -Exclude ".gitkeep" -Force -ErrorAction SilentlyContinue
+    Remove-Item Env:SIM_REJECT_SHARE -ErrorAction SilentlyContinue
     $env:FAULTS = "off"
-    try { & $DockerExe compose up -d publisher worker spark-worker-1 | Out-Null } catch {}
+    try { & $DockerExe compose up -d publisher worker external-sim spark-worker-1 | Out-Null } catch {}
     Write-Info "Повернення середовища у штатно-захищений режим ALLOW_TEST_OVERRIDES=false..."
     $restored = Set-TestOverridesMode -enable $false
     Remove-Item Env:FAULTS -ErrorAction SilentlyContinue

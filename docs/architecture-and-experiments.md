@@ -70,7 +70,7 @@ erDiagram
 ```
 
 - **Контрольована денормалізація і композитні FK (`005_composite_foreign_keys.sql`)**: атрибут `discipline_id` дублюється в `enrollment` та `decanate_roster` для часткового індексу `idx_enrollment_active_student_discipline(student_id, discipline_id) WHERE status IN ('held', 'confirmed')` і захищається складеним `FOREIGN KEY (group_id, discipline_id) REFERENCES discipline_group(id, discipline_id)`.
-- **Незмінність міграцій**: `DatabaseInitializer` звіряє SHA-256 кожного SQL-файлу (`001`–`013`) із таблицею `schema_migrations`. Проблема індексу `003` vs `004` виправлена за правилом roll-forward у `006_global_unique_idempotency_key.sql`.
+- **Незмінність міграцій**: `DatabaseInitializer` звіряє SHA-256 кожного SQL-файлу (`001`–`014`) із таблицею `schema_migrations`. Проблема індексу `003` vs `004` виправлена за правилом roll-forward у `006_global_unique_idempotency_key.sql`.
 - **Масштабований тестовий пул Web О2.1 (`013_web_o21_500_students.sql`)**: додає 500 ізольованих студентів `student-web-o21-001`..`student-web-o21-500` (із синхронізацією у `web_users` тригером `trg_sync_student_to_web_users` з міграції `012`) без модифікації наявної міграції `011`.
 - **Точні величини та час**: ЄКТС зберігаються у `NUMERIC(3,1)` і обчислюються через `decimal`; часові мітки у `TIMESTAMPTZ` (UTC); часове вікно вибору $[opens\_at, closes\_at)$ перевіряється чистою функцією `EnrollmentDomainRules.IsWithinEnrollmentWindow` з урахуванням `Europe/Kyiv`.
 
@@ -144,7 +144,7 @@ erDiagram
 - **Web О2.1 (500 студентів на 25 місць, `student-web-o21-001..500`, `WEB-CONC-25`)**: за `0.762 с` (розподіл 250 запитів на `app-a :8001` та 250 на `app-b :8002`) отримано рівно `25` відповідей `201 Created` (переможців `app-a=12`, `app-b=13`), `475` відповідей `409 Conflict`, інших статусів `0`; підсумковий стан групи: `available=0`, `taken=25/25`, `invariant_holds=true`.
 
 ### 5.2 Досліди РПО ЛР2 (`POST /v1/compute`, `scripts/measure_compute.ps1`)
-- **Точність (О2.2, інтервал $[0, 60]$, еталон $I_{\text{ref}} = 798.7606239117$)**: при подвоєнні $n$ (`100 -> 200 -> 400 -> 800 -> 1600 -> 3200`, `10000 -> 20000`, `100000 -> 200000`) абсолютна похибка падає в `3.9998–4.0003` раза (`O(h^2)`): від `1.4962e-1` при $n=100$ до `3.7405e-8` при $n=200\,000$ (ідентично для `workers = 1, 2, 4` у межах `1.7e-11` машинної похибки підсумовування).
+- **Точність та аналітична межа похибки (О2.2, інтервал $[0, 60]$, еталон $I_{\text{ref}} = 798.7606239117$)**: для $\lambda''(t) = \frac{A}{\tau^2}e^{-t/\tau}$ максимум на $[0, 60]$ досягається при $t=0$ і дорівнює $0.5$, звідки теоретична межа похибки складеного методу трапецій становить $|E_T| \le \frac{(b-a)^3}{12n^2}\max|\lambda''(t)| = \frac{60^3 \cdot 0.5}{12 n^2} = \frac{9000}{n^2}$ (при $n \ge 10^5$ гарантується $|E_T| < 10^{-6}$, що обґрунтовує допуск звірки `1e-6`, а машинна похибка `double` порядку $\sim 10^{-11}$ при підсумовуванні не впливає на звірку). Емпірично при подвоєнні $n$ (`100 -> 200 -> 400 -> 800 -> 1600 -> 3200`, `10000 -> 20000`, `100000 -> 200000`) абсолютна похибка падає в `3.9998–4.0003` раза (`O(h^2)`): від `1.4962e-1` при $n=100$ до `3.7405e-8` при $n=200\,000$ (ідентично для `workers = 1, 2, 4` у межах `1.7e-11`).
 - **Прискорення, ефективність та розкид вимірювань (`bench_n = 250\,000\,000`, 3 незалежні прогони без профайлера, О2.3)**:
 
 | `workers` | Прогін 1 (с) | Прогін 2 (с) | Прогін 3 (с) | Min (с) | Max (с) | Розкид (с / %) | Медіана (с) | Середнє (с) | $S_{\text{med}}$ ($E_{\text{med}}$) | $S_{\text{mean}}$ ($E_{\text{mean}}$) |
@@ -185,11 +185,11 @@ erDiagram
 ### 6.1 Схема даних ЛР4 (`migrations/014_lr4_async_outbox_and_spark_reports.sql`) і порівняльна межа
 
 - **Таблиці ЛР4** (додано в міграції `014` без зміни `001`–`013`):
-  - `operations` (`id`, `enrollment_id`, `student_id`, `kind`, `status IN ('pending','running','succeeded','failed')`, `version`, `idempotency_key`, `request_payload_hash`, `result_json`, `error`, `created_at`, `updated_at`) — стан асинхронної реєстрації для клієнтського опитування.
-  - `outbox_events` (`id`, `aggregate_type`, `aggregate_id`, `partition_key`, `event_type`, `payload_json`, `created_at`, `published_at`) — журнал вихідних подій з частковим індексом за `published_at IS NULL`.
-  - `processed_messages` (`message_id`, `consumer`, `processed_at`) — журнал дедуплікації на стороні Kafka-консюмера (`kafka-worker`).
-  - `notifications` (`id`, `student_id`, `enrollment_id`, `operation_id`, `kind`, `title`, `body_json`, `created_at`) — підсумкові сповіщення студента (`registration.succeeded`, `registration.failed`) без API/WS ЛР5.
-  - `spark_report_runs` (`run_id`, `spark_job_id`, `dataset`, `mode`, `partitions`, `salt_buckets`, `state`, `started_at`, `finished_at`, `duration_ms`, `error`, `plan_text`, `stage_metrics_json`, `rows_json`) — історія й опубліковані знімки пакетних звітів Spark.
+  - `operations` (`id`, `user_id`, `student_id`, `enrollment_id`, `request_id`, `operation_type`, `status IN ('pending','running','succeeded','failed')`, `version`, `idempotency_key`, `request_payload_hash`, `effect_id`, `result_json`, `error_code`, `error_reason`, `created_at`, `updated_at`, `started_at`, `finished_at`; `group_id` підтягується через `JOIN enrollment`) — стан асинхронної реєстрації для клієнтського опитування.
+  - `outbox_events` (`seq_id`, `event_id`, `event_type`, `entity_type`, `entity_id`, `entity_version`, `occurred_at`, `payload`, `published_at`, `publish_attempts`, `last_error`) — журнал вихідних подій з частковим індексом за `published_at IS NULL`.
+  - `processed_messages` (`handler_id`, `event_id`, `processed_at`) — журнал дедуплікації на стороні Kafka-консюмера (`worker`).
+  - `notifications` (`id`, `user_id`, `student_id`, `enrollment_id`, `operation_id`, `kind`, `title`, `message`, `payload`, `created_at`) — підсумкові сповіщення студента (`registration.succeeded`, `registration.failed`) без API/WS ЛР5.
+  - `spark_report_runs` (`run_id`, `spark_job_id`, `dataset`, `mode`, `partitions`, `salt_buckets`, `state`, `started_at`, `finished_at`, `duration_ms`, `error_message`, `plan_text`, `stage_metrics_json`, `result_json`) — історія й опубліковані знімки пакетних звітів Spark.
   - `enrollment_requests.execution_channel` (`'dpc_queue' | 'kafka_outbox'`) — розмежування каналів виконання між чергою РПО ЛР1–ЛР3 і outbox-каналом Web ЛР4.
 - **Збереження вихідного режиму (до коміту `92cb00b`)**: при `REGISTRATION_EXECUTION_MODE=dpc_queue` маршрут `POST /v1/enrollments/{id}/registrations` працює через `enrollment_requests` і `RayTaskClient`; за замовчуванням у ЛР4 увімкнено `REGISTRATION_EXECUTION_MODE=kafka_outbox`.
 
@@ -200,18 +200,18 @@ sequenceDiagram
     participant Client as Web UI :3000
     participant API as app-a / app-b
     participant DB as PostgreSQL 16
-    participant Pub as outbox-publisher
+    participant Pub as publisher
     participant Kafka as Kafka domain-events (3 part.)
-    participant Worker as kafka-worker
+    participant Worker as worker
     participant Sim as external-sim :8090
 
     Client->>API: POST /v1/enrollments/{id}/registrations (Idempotency-Key)
     API->>DB: TX: operations(pending) + outbox_events(registration.requested)
     API-->>Client: 202 Accepted (Location: /v1/operations/{op}, Retry-After: 2)
     Pub->>DB: SELECT ... WHERE published_at IS NULL FOR UPDATE SKIP LOCKED
-    Pub->>Kafka: ProduceAsync(key=entity_id, event_id=id)
+    Pub->>Kafka: ProduceAsync(key=entity_id, event_id=event_id)
     Pub->>DB: UPDATE outbox_events SET published_at = NOW()
-    Kafka-->>Worker: ConsumeAsync (group=decanate-registration-worker)
+    Kafka-->>Worker: Consume (group=registration-worker)
     Worker->>DB: Перевірка processed_messages (skip якщо вже оброблено)
     Worker->>Sim: POST /registrations (Idempotency-Key: opId)
     Sim-->>Worker: 200 accepted (effect_id=dec-...) або 503 / rejected
@@ -224,12 +224,12 @@ sequenceDiagram
   - У межах транзакції `CreateEnrollmentAsync` додатково записуються `enrollment.created` та (при `available == 0`) `group.full` із ключем партиціонування `entity_id`.
   - Під час `operations.status IN ('pending', 'running')` спроби `PATCH /v1/enrollments/{id}`, `POST .../confirm` або `POST .../cancel` відхиляються з `409 Conflict` (`registration_in_progress`), а фонове прострочення `ExpireStaleHeldEnrollmentsAsync` пропускає такі записи; також взаємно блокується одночасна реєстрація того самого `enrollment_id` через Ray (`dpc_queue`) та Kafka (`kafka_outbox`).
   - Читання чужої або відсутньої операції `GET /v1/operations/{op}` повертає `404`.
-  - При `503 Service Unavailable` від `external-sim` (`SIM_ERROR_SHARE=0.05` або `/admin/unavailable?seconds=3`) `kafka-worker` витримує `Retry-After` і виконує повторний запит з тим самим `Idempotency-Key`, **не позначаючи операцію `failed` до отримання остаточного рішення**.
+  - При `503 Service Unavailable` від `external-sim` (`SIM_ERROR_SHARE=0.05` або `/admin/unavailable?seconds=3`) `worker` витримує `Retry-After` і виконує повторний запит з тим самим `Idempotency-Key`, **не позначаючи операцію `failed` до отримання остаточного рішення**.
   - Предметна відмова симулятора (`rejected`, наприклад `«Академічна заборгованість»`) фіксує `operations.status = failed`, створює `notifications(kind='registration.failed')`, зберігає запис у стані `held` без створення рядка в `decanate_roster`.
 - **Зафіксовані живі протоколи збоїв та клієнта (Web О4.4–О4.5)**:
-  - *Збій `publisher_before_send`*: прапорець `faults/publisher_before_send` викликав `fault.hit` (`exit 137`) в `outbox-publisher` з `event_id = 1b56a15a-...` до надсилання в Kafka; контейнер перезапустився за ~0.7 с і опублікував ту саму подію без втрати (`succeeded`, `v3`).
-  - *Збій `after_external_before_commit`*: `external-sim` повернув `accepted` для ключа `3b73683f-...`, `kafka-worker` зафіксував `fault.hit` (`exit 137`) до коміту транзакції; після авторестарту воркер повторно звернувся з тим самим ключем, `external-sim` відповів `"event": "repeat"` без другого ефекту, а БД зафіксувала рівно `1` запис у `decanate_roster` і `1` сповіщення.
-  - *Тимчасова `503` (`/admin/unavailable?seconds=3`)*: `kafka-worker` виконав 2 повтори `external_sim_temporary_unavailable` (`retry_after_s=2`) й довів операцію до `succeeded` (`v3`).
+  - *Збій `publisher_before_send`*: прапорець `faults/publisher_before_send` викликав `fault.hit` (`exit 137`) в `publisher` з `event_id = 1b56a15a-...` до надсилання в Kafka; контейнер перезапустився за ~0.7 с і опублікував ту саму подію без втрати (`succeeded`, `v3`).
+  - *Збій `after_external_before_commit`*: `external-sim` повернув `accepted` для ключа `3b73683f-...`, `worker` зафіксував `fault.hit` (`exit 137`) до коміту транзакції; після авторестарту воркер повторно звернувся з тим самим ключем, `external-sim` відповів `"event": "repeat"` без другого ефекту, а БД зафіксувала рівно `1` запис у `decanate_roster` і `1` сповіщення.
+  - *Тимчасова `503` (`/admin/unavailable?seconds=3`)*: `worker` виконав 2 повтори `external_sim_temporary_unavailable` (`retry_after_s=2`) й довів операцію до `succeeded` (`v3`).
   - *Браузерний UI (`client/index.html`, `client/api.js`)*: у Chromium (`http://localhost:3000`) перевірено `#btnRunWebLab4Scenario` (`7/7`, `succeeded`) та ручне натискання **«У відомість»** — кнопка миттєво стала `disabled` (`у виконанні`), бейдж пройшов `pending -> running -> succeeded`, запис перейшов у `confirmed v2` (`effect_id=dec-26008ae0d1`) без помилок консолі чи CORS.
 
 ### 6.3 Контур РПО ЛР4 (О4.1–О4.5): Parquet зі skew, Spark SQL і відмовостійкість
@@ -238,10 +238,12 @@ sequenceDiagram
   - `control` (`--preset control`): `20` рядків, `seed = 42`, `hot_key = DISC-001` (`8` рядків, `measured_hot_share = 0.4`), `zero_enrollment_discipline = DISC-005` (`0` записів), загальний розмір `5 312` байт (`disciplines.parquet = 2 509` Б, `enrollments_history = 2 803` Б).
   - `main` (`--preset main --rows 2000000 --hot-share 0.4 --seed 42 --parts 16`): `2 000 000` рядків у 16 партиціях, `hot_key = DISC-001` (`800 000` рядків, `measured_hot_share = 0.4`), `zero_enrollment_discipline = DISC-024`, загальний розмір `102 081 046` байт (`disciplines.parquet = 3 550` Б, `enrollments_history = 102 077 496` Б).
 - **Конфігурація Spark-кластера (`configs/spark/spark-defaults.conf`, `compose.yaml`)**:
-  - `Apache Spark 3.5.5` (`spark-master` + `spark-worker-1` + `spark-worker-2`, по `2` ядра та `2 GiB` ОЗУ на воркер); `spark.sql.adaptive.enabled = false`, `spark.sql.autoBroadcastJoinThreshold = -1` (для прозорого й відтворюваного порівняння `SortMergeJoin` + `salting`), `spark.task.maxFailures = 4`, історія подій у `/data/spark/spark-events`.
+  - `Apache Spark 3.5.5` (`spark-master` + `spark-worker-1` + `spark-worker-2`, по `2` ядра та `1536 MiB` ОЗУ на воркер); `spark.sql.adaptive.enabled = false`, `spark.sql.autoBroadcastJoinThreshold = -1` (для прозорого й відтворюваного порівняння `SortMergeJoin` + `salting`), `spark.task.maxFailures = 4`, історія подій у `./data/spark/spark-events` (`/data/spark-events` у контейнері).
+  - Спільний сценарій `checks.yaml` використовує виділену групу `DISC-AI-02` (без звернення до закритого `/v1/admin/reset`) та містить крок `dpc-result` (`GET /v1/enrollment-requests/{operation}`, очікується `status=done`, `recorded_in_roster=true`); для прогону без `10%` імітованих відмов за заборгованістю `external-sim` запускається з `SIM_REJECT_SHARE=0` (за замовчуванням `SIM_REJECT_SHARE=0.10`).
 - **Порівняння фізичних планів (`explain("formatted")`)**:
   - **`baseline`**: `Scan parquet` (`disciplines`, `enrollments_history` з `PushedFilters: [IsNotNull(discipline_id)]`) -> `Exchange(hashpartitioning(discipline_id, 16))` -> `SortMergeJoin LeftOuter` -> двофазний `HashAggregate` (рівень дисципліни, з подальшим кешуванням для факультетів) -> `Exchange(rangepartitioning)` -> `Sort`.
-  - **`salting` (`salt_buckets = 8`)**: таблиця `disciplines` розгортається (`Generate(explode(sequence(0, 7)))`), таблиця `enrollments_history` отримує детерміновану сіль `pmod(xxhash64(enrollment_id), 8)`, після чого `Exchange(hashpartitioning(discipline_id, _salt, 16))` -> `SortMergeJoin LeftOuter` -> часткова агрегація з сіллю (`HashAggregate`) -> фінальне підсумовування по `discipline_id` без солі (`Exchange` + `HashAggregate`).
+  - **`salting` (`salt_buckets = 8`)**: таблиця `disciplines` розгортається (`Generate(explode(sequence(0, 7)))`), таблиця `enrollments_history` отримує детерміновану сіль `pmod(xxhash64(enrollment_id), 8)` та складений ключ `salted_key = concat_ws('#', discipline_id, salt)`, після чого `Exchange(hashpartitioning(salted_key, 16))` -> `SortMergeJoin LeftOuter` -> часткова агрегація з сіллю (`HashAggregate`) -> фінальне підсумовування по `discipline_id` без солі (`Exchange` + `HashAggregate`).
+- **Очікування до запуску (РПО О4.4)**: у `baseline` із вимкненим AQE/broadcast увесь гарячий ключ `DISC-001` (`40%` = `800 000` рядків) потрапить в одну з 16 партицій join-стадії, спричинивши сильний перекіс `max/med` за записами й часом; очікується, що `salting` (`salt_buckets = 8`) розподілить гарячий ключ по 8 кошиках і різко знизить перекіс Stage 4, але додасть невеликі накладні витрати на `explode` довідника та другий `HashAggregate`.
 - **Заміри РПО О4.4 на `main` (`partitions=16, salt_buckets=8`, 3 незалежні прогони, `diffs = 0` vs `reference` у всіх 6 запусках)**:
 
 | Режим | Прогін | `run_id` | Загальний час (мс) | Stage 4 (16 задач) min / med / max (мс) | Розкид Stage 4 (мс / `max/med`) | Записи Stage 4 max / med | Перекіс записів (`max/med`) | Загальний Shuffle Read / Write (байт) |

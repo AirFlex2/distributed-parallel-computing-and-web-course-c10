@@ -1,6 +1,5 @@
 namespace EnrollmentService.Domain;
 
-using Microsoft.AspNetCore.Http;
 using EnrollmentService.Services;
 
 public enum PolicyRejectionReason
@@ -24,13 +23,13 @@ public static class EnrollmentPolicy
     {
         public int GetHttpStatusCode() => Reason switch
         {
-            PolicyRejectionReason.GroupFull => StatusCodes.Status409Conflict,
-            PolicyRejectionReason.DuplicateDiscipline => StatusCodes.Status409Conflict,
-            PolicyRejectionReason.EctsLimitExceeded => StatusCodes.Status422UnprocessableEntity,
-            PolicyRejectionReason.DisciplineLimitExceeded => StatusCodes.Status422UnprocessableEntity,
-            PolicyRejectionReason.WindowClosed => StatusCodes.Status422UnprocessableEntity,
-            PolicyRejectionReason.GroupClosed => StatusCodes.Status422UnprocessableEntity,
-            _ => StatusCodes.Status422UnprocessableEntity
+            PolicyRejectionReason.GroupFull => 409,
+            PolicyRejectionReason.DuplicateDiscipline => 409,
+            PolicyRejectionReason.EctsLimitExceeded => 422,
+            PolicyRejectionReason.DisciplineLimitExceeded => 422,
+            PolicyRejectionReason.WindowClosed => 422,
+            PolicyRejectionReason.GroupClosed => 422,
+            _ => 422
         };
 
         public string GetErrorTitle() => Reason switch
