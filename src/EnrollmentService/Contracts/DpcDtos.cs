@@ -23,7 +23,11 @@ public sealed record EnrollmentAcceptedResponseDto(
     [property: JsonPropertyName("group_id")] string GroupId,
     [property: JsonPropertyName("status")] string Status,
     [property: JsonPropertyName("created_at")] DateTimeOffset CreatedAt
-);
+)
+{
+    [JsonPropertyName("state")]
+    public string State => Status;
+}
 
 public sealed record EnrollmentStatusResponseDto(
     [property: JsonPropertyName("id")] Guid Id,
@@ -40,7 +44,14 @@ public sealed record EnrollmentStatusResponseDto(
     [property: JsonPropertyName("delivery_wait_ms")] double? DeliveryWaitMs,
     [property: JsonPropertyName("assigned_group_id")] string? AssignedGroupId = null,
     [property: JsonPropertyName("recorded_in_roster")] bool RecordedInRoster = false
-);
+)
+{
+    [JsonPropertyName("state")]
+    public string State => Status;
+
+    [JsonPropertyName("reason")]
+    public string? Reason => RejectionReason;
+}
 
 public sealed record GroupSeatsResponseDto(
     [property: JsonPropertyName("group_id")] string GroupId,

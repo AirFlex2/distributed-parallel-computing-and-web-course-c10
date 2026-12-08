@@ -636,7 +636,7 @@ components:
 
     DpcEnrollmentAcceptedResponse:
       type: object
-      required: [id, student_id, group_id, status, created_at]
+      required: [id, student_id, group_id, status, state, created_at]
       properties:
         id:
           type: string
@@ -648,13 +648,17 @@ components:
         status:
           type: string
           enum: [queued, processing, done, rejected, failed]
+        state:
+          type: string
+          enum: [queued, processing, done, rejected, failed]
+          description: Стан заявки, ідентичний полю status.
         created_at:
           type: string
           format: date-time
 
     DpcEnrollmentStatusResponse:
       type: object
-      required: [id, student_id, group_id, status, created_at]
+      required: [id, student_id, group_id, status, state, created_at]
       properties:
         id:
           type: string
@@ -670,8 +674,15 @@ components:
         status:
           type: string
           enum: [queued, processing, done, rejected, failed]
+        state:
+          type: string
+          enum: [queued, processing, done, rejected, failed]
+          description: Стан заявки, ідентичний полю status.
         rejection_reason:
           type: [string, "null"]
+        reason:
+          type: [string, "null"]
+          description: Причина відхилення або помилки, ідентична полю rejection_reason.
         created_at:
           type: string
           format: date-time
@@ -2391,6 +2402,7 @@ paths:
                 student_id: "student-1"
                 group_id: "DISC-DPC-01"
                 status: "queued"
+                state: "queued"
                 created_at: "2026-11-01T12:00:00Z"
         "400":
           description: Синтаксична помилка JSON або довжина Idempotency-Key перевищує 128 символів
@@ -2477,7 +2489,9 @@ paths:
                 student_id: "student-1"
                 group_id: "DISC-DPC-01"
                 status: "done"
+                state: "done"
                 rejection_reason: null
+                reason: null
                 created_at: "2026-10-30T08:00:00Z"
                 started_at: "2026-10-30T08:00:00.001Z"
                 finished_at: "2026-10-30T08:00:00.439Z"

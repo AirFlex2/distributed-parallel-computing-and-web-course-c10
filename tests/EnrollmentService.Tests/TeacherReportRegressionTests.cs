@@ -212,6 +212,74 @@ public sealed class TeacherReportRegressionUnitTests
         Assert.True(unsafeAllowed.UnsafeMode);
         Assert.Equal("unprotected", unsafeAllowed.ResourceMode);
     }
+
+    [Theory]
+    [InlineData("queued", null)]
+    [InlineData("processing", null)]
+    [InlineData("done", null)]
+    [InlineData("rejected", "У групі DISC-DPC-01 немає вільних місць.")]
+    [InlineData("failed", "Внутрішня помилка виконання.")]
+    public void DpcDtos_SerializeStateAndReasonEqualToStatusAndRejectionReason(string expectedState, string? expectedReason)
+    {
+        var now = DateTimeOffset.Parse("2026-12-08T18:00:00Z");
+        var id = Guid.NewGuid();
+
+        var accepted = new EnrollmentAcceptedResponseDto(id, "student-1", "DISC-DPC-01", expectedState, now);
+        string acceptedJson = JsonSerializer.Serialize(accepted);
+        using (var accDoc = JsonDocument.Parse(acceptedJson))
+        {
+            Assert.Equal(expectedState, accDoc.RootElement.GetProperty("status").GetString());
+            Assert.Equal(expectedState, accDoc.RootElement.GetProperty("state").GetString());
+        }
+
+        var acceptedRoundTrip = JsonSerializer.Deserialize<EnrollmentAcceptedResponseDto>(acceptedJson);
+        Assert.NotNull(acceptedRoundTrip);
+        Assert.Equal(expectedState, acceptedRoundTrip!.Status);
+        Assert.Equal(expectedState, acceptedRoundTrip.State);
+
+        var statusDto = new EnrollmentStatusResponseDto(
+            id,
+            "student-1",
+            "DISC-DPC-01",
+            expectedState,
+            expectedReason,
+            now,
+            now,
+            expectedState is "done" or "rejected" or "failed" ? now : null,
+            null,
+            1.5,
+            250.0,
+            null,
+            expectedState == "done" ? "DISC-DPC-01" : null,
+            expectedState == "done");
+
+        string statusJson = JsonSerializer.Serialize(statusDto);
+        using (var stDoc = JsonDocument.Parse(statusJson))
+        {
+            Assert.Equal(expectedState, stDoc.RootElement.GetProperty("status").GetString());
+            Assert.Equal(expectedState, stDoc.RootElement.GetProperty("state").GetString());
+
+            var rejProp = stDoc.RootElement.GetProperty("rejection_reason");
+            var reasonProp = stDoc.RootElement.GetProperty("reason");
+            if (expectedReason == null)
+            {
+                Assert.Equal(JsonValueKind.Null, rejProp.ValueKind);
+                Assert.Equal(JsonValueKind.Null, reasonProp.ValueKind);
+            }
+            else
+            {
+                Assert.Equal(expectedReason, rejProp.GetString());
+                Assert.Equal(expectedReason, reasonProp.GetString());
+            }
+        }
+
+        var statusRoundTrip = JsonSerializer.Deserialize<EnrollmentStatusResponseDto>(statusJson);
+        Assert.NotNull(statusRoundTrip);
+        Assert.Equal(expectedState, statusRoundTrip!.Status);
+        Assert.Equal(expectedState, statusRoundTrip.State);
+        Assert.Equal(expectedReason, statusRoundTrip.RejectionReason);
+        Assert.Equal(expectedReason, statusRoundTrip.Reason);
+    }
 }
 
 public sealed partial class E2EHttpEndpointTests
@@ -315,5 +383,65 @@ public sealed partial class E2EHttpEndpointTests
         Assert.Equal(HttpStatusCode.BadRequest, (await dpcClient.GetAsync("/v1/decanate-roster?request_id=")).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await dpcClient.GetAsync("/v1/decanate-roster?unknown=1")).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await dpcClient.GetAsync("/v1/enrollment-requests/not-a-uuid")).StatusCode);
+
+        // 7. РПО О1.1 / О3.3 / О3.4: POST /v1/enrollment-requests та GET Location повертають state == status та reason == rejection_reason
+        string idemKey = $"reg-state-{Guid.NewGuid():N}";
+        using var dpcPostReq = new HttpRequestMessage(HttpMethod.Post, "/v1/enrollment-requests")
+        {
+            Content = new StringContent("{\"student_id\":\"student-1\",\"group_id\":\"DISC-DPC-01\"}", Encoding.UTF8, "application/json")
+        };
+        dpcPostReq.Headers.Add("Idempotency-Key", idemKey);
+        var dpcPostResp = await dpcClient.SendAsync(dpcPostReq);
+        Assert.Equal(HttpStatusCode.Accepted, dpcPostResp.StatusCode);
+        Assert.NotNull(dpcPostResp.Headers.Location);
+
+        using (var postDoc = JsonDocument.Parse(await dpcPostResp.Content.ReadAsStringAsync()))
+        {
+            string? postStatus = postDoc.RootElement.GetProperty("status").GetString();
+            string? postState = postDoc.RootElement.GetProperty("state").GetString();
+            Assert.Equal("queued", postStatus);
+            Assert.Equal(postStatus, postState);
+        }
+
+        // Ідемпотентний повтор теж повинен містити state == status
+        using var dpcRepeatReq = new HttpRequestMessage(HttpMethod.Post, "/v1/enrollment-requests")
+        {
+            Content = new StringContent("{\"student_id\":\"student-1\",\"group_id\":\"DISC-DPC-01\"}", Encoding.UTF8, "application/json")
+        };
+        dpcRepeatReq.Headers.Add("Idempotency-Key", idemKey);
+        var dpcRepeatResp = await dpcClient.SendAsync(dpcRepeatReq);
+        Assert.Equal(HttpStatusCode.Accepted, dpcRepeatResp.StatusCode);
+        using (var repeatDoc = JsonDocument.Parse(await dpcRepeatResp.Content.ReadAsStringAsync()))
+        {
+            Assert.Equal(repeatDoc.RootElement.GetProperty("status").GetString(), repeatDoc.RootElement.GetProperty("state").GetString());
+        }
+
+        string? terminalState = null;
+        for (int attempt = 0; attempt < 80; attempt++)
+        {
+            var getResp = await dpcClient.GetAsync(dpcPostResp.Headers.Location);
+            Assert.Equal(HttpStatusCode.OK, getResp.StatusCode);
+            using var getDoc = JsonDocument.Parse(await getResp.Content.ReadAsStringAsync());
+            string? st = getDoc.RootElement.GetProperty("status").GetString();
+            string? state = getDoc.RootElement.GetProperty("state").GetString();
+            Assert.Equal(st, state);
+            Assert.True(getDoc.RootElement.TryGetProperty("reason", out var reasonProp));
+            Assert.True(getDoc.RootElement.TryGetProperty("rejection_reason", out var rejProp));
+            Assert.Equal(rejProp.ValueKind, reasonProp.ValueKind);
+            if (rejProp.ValueKind == JsonValueKind.String)
+            {
+                Assert.Equal(rejProp.GetString(), reasonProp.GetString());
+            }
+
+            if (state is "done" or "rejected" or "failed")
+            {
+                terminalState = state;
+                break;
+            }
+            await Task.Delay(50);
+        }
+
+        Assert.NotNull(terminalState);
+        Assert.NotEqual("failed", terminalState);
     }
 }
