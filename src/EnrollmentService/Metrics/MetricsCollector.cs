@@ -542,6 +542,8 @@ public sealed class MetricsCollector
                 workers = options.Workers,
                 in_flight_limit = options.InFlightLimit,
                 dpc_execution_backend = options.DpcExecutionBackend,
+                resource_mode = options.ResourceMode,
+                receiver_delay_ms = options.ReceiverDelayMs,
                 ray_dispatcher_url = options.RayDispatcherUrl,
                 unsafe_mode = options.UnsafeMode,
                 allow_test_overrides = options.AllowTestOverrides,
@@ -551,7 +553,8 @@ public sealed class MetricsCollector
             in_flight = Interlocked.Read(ref _inProcessingCount),
             max_in_flight_observed = Interlocked.Read(ref _maxInFlightObserved),
             in_processing = Interlocked.Read(ref _inProcessingCount),
-            rejected = Interlocked.Read(ref _totalRejected),
+            rejected = Interlocked.Read(ref _total429),
+            domain_rejected = Interlocked.Read(ref _totalRejected),
             counters = new
             {
                 total_accepted = Interlocked.Read(ref _totalAccepted),

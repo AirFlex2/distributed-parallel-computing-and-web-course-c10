@@ -48,6 +48,23 @@ def _log_json(event: str, **fields) -> None:
         pass
 
 
+def _resolve_api_token() -> str:
+    api_auth = (os.environ.get("API_AUTH_TOKEN") or "").strip()
+    api_tok = (os.environ.get("API_TOKEN") or "").strip()
+    if api_tok and (not api_auth or api_auth == "secret-c10-token-2026"):
+        return api_tok
+    return api_auth or "secret-c10-token-2026"
+
+
+def _resolve_fault_dir(payload_dir: Optional[str]) -> str:
+    return str(
+        payload_dir
+        or os.environ.get("FAULTS_DIR")
+        or os.environ.get("FAULT_DIR")
+        or "/faults"
+    )
+
+
 def _get_ray_attempt_number() -> int:
     try:
         ctx = ray.get_runtime_context()
@@ -77,6 +94,16 @@ def execute_dpc_enrollment_task(payload: dict) -> dict:
     host_name = socket.gethostname()
     ray_attempt = _get_ray_attempt_number()
 
+    _log_json(
+        "ray.task.started",
+        request_id=request_id,
+        student_id=student_id,
+        group_id=group_id,
+        ray_host=host_name,
+        worker_pid=worker_pid,
+        ray_attempt=ray_attempt,
+    )
+
     delay_ms = min_ms if is_unsafe else random.randint(min_ms, max_ms)
     if delay_ms > 0:
         time.sleep(delay_ms / 1000.0)
@@ -85,7 +112,7 @@ def execute_dpc_enrollment_task(payload: dict) -> dict:
         "INTERNAL_RECEIVER_URL",
         "http://app-a:8080/v1/internal/ray-effect-receiver",
     )
-    auth_token = os.environ.get("API_AUTH_TOKEN", "secret-c10-token-2026")
+    auth_token = _resolve_api_token()
     internal_secret = os.environ.get("INTERNAL_RECEIVER_SECRET", "c10-internal-ray-secret")
 
     receiver_payload = {
@@ -104,15 +131,16 @@ def execute_dpc_enrollment_task(payload: dict) -> dict:
         "Content-Type": "application/json",
     }
 
-    with httpx.Client(timeout=20.0) as client:
+    with httpx.Client(timeout=35.0) as client:
         resp = client.post(receiver_url, json=receiver_payload, headers=headers)
         resp.raise_for_status()
         decision = resp.json()
 
     # РПО ЛР3 (О3.4): Керована відмова після запису ефекту приймачем (HTTP 200), але ДО ack завершення задачі в Ray.
-    faults_enabled = bool(payload.get("faults_enabled", False))
+    env_faults = (os.environ.get("FAULTS") or "").strip().lower() in ("on", "true", "1")
+    faults_enabled = bool(payload.get("faults_enabled", env_faults))
     if faults_enabled:
-        fault_dir = str(payload.get("faults_dir") or "/faults")
+        fault_dir = _resolve_fault_dir(payload.get("faults_dir"))
         flag_path = os.path.join(fault_dir, "after_effect_before_ack")
         if os.path.exists(flag_path):
             claimed_path = os.path.join(
@@ -126,10 +154,12 @@ def execute_dpc_enrollment_task(payload: dict) -> dict:
                     pass
                 _log_json(
                     "fault.hit",
+                    place="after_effect_before_ack",
                     fault="after_effect_before_ack",
                     request_id=request_id,
                     student_id=student_id,
                     group_id=group_id,
+                    ray_host=host_name,
                     worker_pid=worker_pid,
                     ray_attempt=ray_attempt,
                     already_applied=decision.get("already_applied", False),
@@ -143,6 +173,17 @@ def execute_dpc_enrollment_task(payload: dict) -> dict:
                 pass
             except OSError:
                 pass
+
+    _log_json(
+        "ray.task.completed",
+        request_id=request_id,
+        status=decision["status"],
+        ray_host=host_name,
+        worker_pid=worker_pid,
+        ray_attempt=ray_attempt,
+        already_applied=bool(decision.get("already_applied", False)),
+        delivery_count=int(decision.get("delivery_count", 1)),
+    )
 
     return {
         "status": decision["status"],
@@ -191,7 +232,7 @@ async def dispatch(
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
     x_ray_internal_secret: Optional[str] = Header(default=None, alias="X-Ray-Internal-Secret"),
 ):
-    expected_token = os.environ.get("API_AUTH_TOKEN", "secret-c10-token-2026")
+    expected_token = _resolve_api_token()
     provided_token = ""
     if authorization and authorization.startswith("Bearer "):
         provided_token = authorization[len("Bearer "):].strip()

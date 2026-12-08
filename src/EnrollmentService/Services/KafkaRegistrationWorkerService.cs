@@ -59,7 +59,8 @@ public sealed class KafkaRegistrationWorkerService
             AutoOffsetReset = AutoOffsetReset.Earliest,
             EnableAutoCommit = false,
             EnableAutoOffsetStore = false,
-            SessionTimeoutMs = 15000,
+            SessionTimeoutMs = 6000,
+            HeartbeatIntervalMs = 2000,
             MaxPollIntervalMs = 300000
         };
 

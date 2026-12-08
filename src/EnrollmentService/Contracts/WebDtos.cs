@@ -37,6 +37,18 @@ public sealed class PatchWebEnrollmentDto
     public int? Version { get; set; }
 }
 
+public sealed class CancelWebEnrollmentDto
+{
+    [JsonPropertyName("reason")]
+    public string? Reason { get; set; }
+}
+
+public sealed class CloseGroupRequestDto
+{
+    [JsonPropertyName("reason")]
+    public string? Reason { get; set; }
+}
+
 public sealed class WebLoginRequestDto
 {
     [JsonPropertyName("username")]

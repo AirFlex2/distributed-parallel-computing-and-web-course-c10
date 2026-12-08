@@ -14,26 +14,10 @@ public static class ReportEndpoints
             SparkReportService reportService,
             ServiceOptions opts) =>
         {
-            SparkReportRefreshRequestDto? req = null;
-            using (var reader = new StreamReader(ctx.Request.Body, leaveOpen: true))
+            var (req, bodyProblem, _) = await HttpPayloadHelper.ReadAndValidateOptionalObjectAsync<SparkReportRefreshRequestDto>(ctx, opts);
+            if (bodyProblem != null)
             {
-                string rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
-                if (!string.IsNullOrWhiteSpace(rawBody))
-                {
-                    try
-                    {
-                        req = JsonSerializer.Deserialize<SparkReportRefreshRequestDto>(rawBody);
-                    }
-                    catch (JsonException)
-                    {
-                        return ProblemDetailsMapper.CreateProblemResult(
-                            ctx, opts,
-                            StatusCodes.Status400BadRequest,
-                            "Некоректний JSON",
-                            "Не вдалося розібрати параметри запуску звіту.",
-                            "invalid_json");
-                    }
-                }
+                return bodyProblem;
             }
 
             req ??= new SparkReportRefreshRequestDto();

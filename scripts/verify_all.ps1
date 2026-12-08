@@ -376,11 +376,14 @@ if ([int]$unauthGroupClose.StatusCode -eq 401 -and [int]$invalidAuthGroupClose.S
 }
 
 $unauthMetrics = Invoke-WebRequest -Uri "$BaseUrl/metrics" -Method Get -SkipHttpErrorCheck
-$invalidAuthMetrics = Invoke-WebRequest -Uri "$BaseUrl/metrics" -Method Get -Headers @{ "Authorization" = "Bearer invalid-token-12345" } -SkipHttpErrorCheck
-if ([int]$unauthMetrics.StatusCode -eq 401 -and [int]$invalidAuthMetrics.StatusCode -eq 401) {
-    Write-Pass "Маршрут GET /metrics надійно захищено Bearer-токеном (без токена: 401, недійсний токен: 401)"
+$unauthMetricsJson = $null
+if ([int]$unauthMetrics.StatusCode -eq 200) {
+    $unauthMetricsJson = (Get-ResponseText $unauthMetrics) | ConvertFrom-Json
+}
+if ([int]$unauthMetrics.StatusCode -eq 200 -and $null -ne $unauthMetricsJson -and $null -ne $unauthMetricsJson.queue_length -and $null -ne $unauthMetricsJson.in_flight -and $null -ne $unauthMetricsJson.rejected) {
+    Write-Pass "РПО О1.5: Публічний службовий маршрут GET /metrics доступний без Bearer (200 OK, поля queue_length, in_flight, rejected наявні)"
 } else {
-    Write-Fail "Помилка автентифікації GET /metrics: unauth=$([int]$unauthMetrics.StatusCode), invalid=$([int]$invalidAuthMetrics.StatusCode)"
+    Write-Fail "Помилка перевірки публічного GET /metrics: status=$([int]$unauthMetrics.StatusCode)"
 }
 
 $noUserPost = Invoke-WebRequest -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "X-User-Id" = "student-1" } -Body '{"group_id":"DISC-WEB-01"}' -SkipHttpErrorCheck
@@ -1064,6 +1067,20 @@ try {
         Write-Fail "Помилка перевірки пошкодженого JSON: status=$([int]$malformedJsonRes.StatusCode)"
     }
 
+    # 10.1b Коректний JSON не-об'єкт [] та NUL-символ -> 422 Unprocessable Content; невалідне тіло cancel -> 422 (О1.3, О1.4 Web)
+    $arrayJsonRes = Invoke-WebRequest -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers (Get-WebEnrollmentHeaders "student-1") -Body '[]' -SkipHttpErrorCheck
+    $nulJsonRes = Invoke-WebRequest -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers (Get-WebEnrollmentHeaders "student-1") -Body '{"group_id":"DISC\u0000WEB"}' -SkipHttpErrorCheck
+    $cancelBadBodyRes = Invoke-WebRequest -Uri "$BaseUrl/v1/enrollments/00000000-0000-0000-0000-000000000001/cancel" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $tokWebS1" } -Body '[]' -SkipHttpErrorCheck
+    $missingNonUuidGet = Invoke-WebRequest -Uri "$BaseUrl/v1/enrollments/nonexistent-object-id" -Method Get -Headers @{ "Authorization" = "Bearer $tokWebS1" } -SkipHttpErrorCheck
+    $missingNonUuidBody = (Get-ResponseText $missingNonUuidGet) | ConvertFrom-Json
+    $cors8081 = Invoke-WebRequest -Uri "$BaseUrl/v1/enrollments" -Method Options -Headers @{ "Origin" = "http://localhost:8081"; "Access-Control-Request-Method" = "POST"; "Access-Control-Request-Headers" = "Authorization,Content-Type,Idempotency-Key" } -SkipHttpErrorCheck
+    $rosterEmptyReqId = Invoke-WebRequest -Uri "$BaseUrl/v1/decanate-roster?request_id=" -Method Get -Headers $Headers -SkipHttpErrorCheck
+    if ([int]$arrayJsonRes.StatusCode -eq 422 -and [int]$nulJsonRes.StatusCode -eq 422 -and [int]$cancelBadBodyRes.StatusCode -eq 422 -and [int]$missingNonUuidGet.StatusCode -eq 404 -and $missingNonUuidBody.error_code -eq "enrollment_not_found" -and [int]$cors8081.StatusCode -eq 204 -and $cors8081.Headers["Access-Control-Allow-Origin"] -eq "http://localhost:8081" -and [int]$rosterEmptyReqId.StatusCode -eq 400) {
+        Write-Pass "Регресії звіту викладача: []->422, NUL->422, cancel []->422, missing non-UUID->404 enrollment_not_found, CORS 8081->204, roster ?request_id=->400"
+    } else {
+        Write-Fail "Помилка регресій звіту викладача: arr=$([int]$arrayJsonRes.StatusCode), nul=$([int]$nulJsonRes.StatusCode), cancelBad=$([int]$cancelBadBodyRes.StatusCode), nonUuid=$([int]$missingNonUuidGet.StatusCode)/$($missingNonUuidBody.error_code), cors8081=$([int]$cors8081.StatusCode)/$($cors8081.Headers['Access-Control-Allow-Origin']), rosterEmpty=$([int]$rosterEmptyReqId.StatusCode)"
+    }
+
     # 10.2 Невідома група у Web-контурі -> 404 Not Found (О1.4 Web)
     $unknownWebGroupRes = Invoke-WebRequest -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers (Get-WebEnrollmentHeaders "student-1") -Body '{"group_id":"NON-EXISTENT-GRP"}' -SkipHttpErrorCheck
     $unknownWebGroupBody = (Get-ResponseText $unknownWebGroupRes) | ConvertFrom-Json
@@ -1556,12 +1573,12 @@ try {
 
     $freshS1Tok = Get-WebToken "student-1"
     $dpcOnMeRes = Invoke-WebRequest -Uri "$BaseUrl/v1/me" -Method Get -Headers @{ "Authorization" = "Bearer $Token" } -SkipHttpErrorCheck
-    $webOnMetricsRes = Invoke-WebRequest -Uri "$BaseUrl/metrics" -Method Get -Headers @{ "Authorization" = "Bearer $freshS1Tok" } -SkipHttpErrorCheck
+    $webOnDpcSeatsRes = Invoke-WebRequest -Uri "$BaseUrl/v1/group-seats" -Method Get -Headers @{ "Authorization" = "Bearer $freshS1Tok" } -SkipHttpErrorCheck
 
-    if ($me13OnB.id -eq "student-1" -and [int]$meAfterLogoutA.StatusCode -eq 401 -and [int]$meAfterLogoutB.StatusCode -eq 401 -and [int]$dpcOnMeRes.StatusCode -eq 401 -and [int]$webOnMetricsRes.StatusCode -eq 401) {
+    if ($me13OnB.id -eq "student-1" -and [int]$meAfterLogoutA.StatusCode -eq 401 -and [int]$meAfterLogoutB.StatusCode -eq 401 -and [int]$dpcOnMeRes.StatusCode -eq 401 -and [int]$webOnDpcSeatsRes.StatusCode -eq 401) {
         Write-Pass "Web О3.1: Вхід на app-a, перевірка /v1/me на app-b (підроблений X-User-Id проігноровано), відкликання logout на обох вузлах (401) та суворе розділення токенів Web/РПО підтверджено."
     } else {
-        Write-Fail "Помилка Web О3.1: meId=$($me13OnB.id), afterLogoutA=$([int]$meAfterLogoutA.StatusCode), afterLogoutB=$([int]$meAfterLogoutB.StatusCode), dpcOnMe=$([int]$dpcOnMeRes.StatusCode), webOnMetrics=$([int]$webOnMetricsRes.StatusCode)"
+        Write-Fail "Помилка Web О3.1: meId=$($me13OnB.id), afterLogoutA=$([int]$meAfterLogoutA.StatusCode), afterLogoutB=$([int]$meAfterLogoutB.StatusCode), dpcOnMe=$([int]$dpcOnMeRes.StatusCode), webOnDpcSeats=$([int]$webOnDpcSeatsRes.StatusCode)"
     }
 
     # 13.2 О3.2: Ізоляція записів (однаковий 404), PATCH + If-Match, заборона підміни полів (422), RBAC staff на /close
@@ -1586,8 +1603,8 @@ try {
     $patchEtag = [string]($patchOk.Headers["ETag"] | Select-Object -First 1)
     $patchBodyTamper = Invoke-WebRequest -Uri "$BaseUrl/v1/enrollments/$enr13Id" -Method Patch -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $tok13S1" } -Body '{"group_id":"DISC-SEC-03","status":"confirmed"}' -SkipHttpErrorCheck
 
-    $closeUserRes = Invoke-WebRequest -Uri "$BaseUrl/v1/groups/DISC-ONE-SEAT/close" -Method Post -Headers @{ "Authorization" = "Bearer $tok13S1" } -SkipHttpErrorCheck
-    $closeStaffRes = Invoke-WebRequest -Uri "$BaseUrl/v1/groups/DISC-ONE-SEAT/close" -Method Post -Headers @{ "Authorization" = "Bearer $tok13Staff" } -SkipHttpErrorCheck
+    $closeUserRes = Invoke-WebRequest -Uri "$BaseUrl/v1/groups/DISC-STAFF-CLOSE/close" -Method Post -Headers @{ "Authorization" = "Bearer $tok13S1" } -SkipHttpErrorCheck
+    $closeStaffRes = Invoke-WebRequest -Uri "$BaseUrl/v1/groups/DISC-STAFF-CLOSE/close" -Method Post -Headers @{ "Authorization" = "Bearer $tok13Staff" } -SkipHttpErrorCheck
     $closeStaffBody = (Get-ResponseText $closeStaffRes) | ConvertFrom-Json
 
     if (-not $s2SeesS1 -and [int]$foreignGet.StatusCode -eq 404 -and [int]$missingGet.StatusCode -eq 404 -and [int]$foreignCancel.StatusCode -eq 404 -and [int]$patchConflict.StatusCode -eq 409 -and [int]$patchOk.StatusCode -eq 200 -and $patchOkBody.group_id -eq "DISC-DB-01" -and $patchOkBody.version -eq 2 -and $patchEtag -eq '"v2"' -and [int]$patchBodyTamper.StatusCode -eq 422 -and [int]$closeUserRes.StatusCode -eq 403 -and [int]$closeStaffRes.StatusCode -eq 200 -and $closeStaffBody.closed -eq $true) {
@@ -1752,12 +1769,12 @@ console.log(JSON.stringify({
     # --------------------------------------------------------------------------
     Write-Header "14. Курс «РПО» ЛР3: Кластер Ray (О3.1), IN_FLIGHT_LIMIT (О3.2), ідемпотентний ефект (О3.3) та збій до ack (О3.4)"
 
-    # 14.1 О3.1: Стан Ray кластера (ray-head + ray-worker >= 2 вузли), захист /dispatch та виконання заявки через Ray
+    # 14.1 О3.1: Стан Ray кластера (ray-head + ray-worker + ray-worker-2 >= 3 вузли), захист /dispatch та виконання заявки через Ray
     $rayHealth = Invoke-RestMethod -Uri "http://127.0.0.1:8266/health" -Method Get -TimeoutSec 5
-    if ((($rayHealth.ray_connected -eq $true) -or ($rayHealth.status -eq "ok")) -and [int]$rayHealth.alive_nodes -ge 2) {
+    if ((($rayHealth.ray_connected -eq $true) -or ($rayHealth.status -eq "ok")) -and [int]$rayHealth.alive_nodes -ge 3) {
         Write-Pass "РПО О3.1: Кластер Ray активний (ray_connected=$($rayHealth.ray_connected), status=$($rayHealth.status), alive_nodes=$($rayHealth.alive_nodes))."
     } else {
-        Write-Fail "Кластер Ray не готовий або менше 2 вузлів: ray_connected=$($rayHealth.ray_connected), status=$($rayHealth.status), alive_nodes=$($rayHealth.alive_nodes)"
+        Write-Fail "Кластер Ray не готовий або менше 3 вузлів (head + 2 воркери): ray_connected=$($rayHealth.ray_connected), status=$($rayHealth.status), alive_nodes=$($rayHealth.alive_nodes)"
     }
 
     $rayDispatchPayload = '{"request_id":"00000000-0000-0000-0000-000000000001","student_id":"student-1","group_id":"DISC-DPC-01"}'
@@ -1783,10 +1800,10 @@ console.log(JSON.stringify({
     }
     $effRow = (& $DockerExe compose exec -e PGPASSWORD=dpc_password -T postgres psql -U dpc_user -d dpc_c10 -t -A -c "SELECT status || '|' || delivery_count || '|' || worker_id FROM dpc_applied_effects WHERE request_id = '$rayReqId';") | Out-String
     $effRowTrim = $effRow.Trim()
-    if ($null -ne $rayFinal -and $rayFinal.status -eq "done" -and $effRowTrim -match '^done\|1\|ray:ray-worker:pid-\d+$') {
-        Write-Pass "РПО О3.1 та О3.3: Заявка $rayReqId виконана на окремому воркері ray-worker зі збереженням у dpc_applied_effects ($effRowTrim) та decanate_roster."
+    if ($null -ne $rayFinal -and $rayFinal.status -eq "done" -and $effRowTrim -match '^done\|1\|ray:ray-worker(-2)?:pid-\d+$') {
+        Write-Pass "РПО О3.1 та О3.3: Заявка $rayReqId виконана на окремому воркері Ray зі збереженням у dpc_applied_effects ($effRowTrim) та decanate_roster."
     } else {
-        Write-Fail "Помилка виконання заявки на ray-worker О3.1/О3.3: status=$($rayFinal.status), effect='$effRowTrim' (очікується worker_id=ray:ray-worker:pid-...)"
+        Write-Fail "Помилка виконання заявки на воркері Ray О3.1/О3.3: status=$($rayFinal.status), effect='$effRowTrim' (очікується worker_id=ray:ray-worker(-2)?:pid-...)"
     }
 
     # 14.2 О3.2: Обмеження кількості незавершених задач IN_FLIGHT_LIMIT=2
@@ -1851,7 +1868,7 @@ console.log(JSON.stringify({
     }
 
     Start-Sleep -Milliseconds 500
-    $rayLogs = (& $DockerExe compose logs --since $rayFaultSinceUtc ray-head ray-worker 2>&1) -join "`n"
+    $rayLogs = (& $DockerExe compose logs --since $rayFaultSinceUtc ray-head ray-worker ray-worker-2 2>&1) -join "`n"
     $hasRayFaultHit = $rayLogs -match 'fault\.hit' -and $rayLogs -match 'after_effect_before_ack'
     $rayFlagDeleted = -not (Test-Path $rayFaultHostFile)
     $effFaultInfo = ((& $DockerExe compose exec -e PGPASSWORD=dpc_password -T postgres psql -U dpc_user -d dpc_c10 -t -A -c "SELECT status || '|' || delivery_count || '|' || (SELECT COUNT(*)::INT FROM decanate_roster WHERE request_id = '$rayFaultId') FROM dpc_applied_effects WHERE request_id = '$rayFaultId';") | Out-String).Trim()
@@ -1868,12 +1885,11 @@ console.log(JSON.stringify({
     # --------------------------------------------------------------------------
     Write-Header "15. Курс «Web» ЛР4: Асинхронні операції, Outbox/Kafka, external-sim та збої (О4.1–О4.5)"
 
-    # Повертаємо FAULTS=off на app-a/app-b після кроку 14 перед запуском Web ЛР4
-    $env:FAULTS = "off"
+    # Очищаємо прапорці відмов після кроку 14 перед запуском Web ЛР4 (FAULTS залишається штатним 'on')
+    Remove-Item (Join-Path $RepoRoot "faults/*") -Exclude ".gitkeep" -Force -ErrorAction SilentlyContinue
     $env:ALLOW_TEST_OVERRIDES = "true"
-    & $DockerExe compose up -d --force-recreate app-a app-b | Out-Null
+    & $DockerExe compose up -d app-a app-b ray-worker ray-worker-2 | Out-Null
     & $DockerExe compose restart nginx | Out-Null
-    Remove-Item Env:FAULTS -ErrorAction SilentlyContinue
     Remove-Item Env:ALLOW_TEST_OVERRIDES -ErrorAction SilentlyContinue
     for ($w = 0; $w -lt 40; $w++) {
         Start-Sleep -Milliseconds 300
@@ -1970,7 +1986,9 @@ console.log(JSON.stringify({
         Write-Fail "Очікувався детермінований succeeded при SIM_REJECT_SHARE=0 для Web О4.1–О4.3, отримано: $($w4OpFinal.status)"
     }
 
-    # Повторюваний прогін точного сценарію checks.yaml (student-1 + DISC-AI-02) 2 рази поспіль із новим Idempotency-Key без ручного втручання
+    # Ізольований повторний прогін точного сценарію checks.yaml (student-1 + DISC-AI-02) 2 рази поспіль
+    # з адміністративним скиданням стенда (/v1/admin/reset) перед кожною ітерацією (не є повторюваністю без скидання:
+    # без скидання повторний запис student-1 на ту саму дисципліну DISC-AI блокується інваріантом С10 -> 409 duplicate_discipline_enrollment)
     $scTokS1 = Get-WebToken "student-1"
     for ($scRun = 1; $scRun -le 2; $scRun++) {
         $null = Invoke-RestMethod -Uri "$BaseUrl/v1/admin/reset?unsafeMode=false" -Method Post -Headers $Headers
@@ -1988,10 +2006,19 @@ console.log(JSON.stringify({
         $scDpc = Invoke-RestMethod -Uri "http://localhost:8000/v1/enrollment-requests/$scOpId" -Method Get -Headers $Headers
         $scEnrFinal = Invoke-RestMethod -Uri "$BaseUrl/v1/enrollments/$scEnrId" -Method Get -Headers @{ "Authorization" = "Bearer $scTokS1" }
         if ([int]$scEnrRes.StatusCode -eq 201 -and [int]$scRegRes.StatusCode -eq 202 -and $scOpSt.status -eq "succeeded" -and $scDpc.status -eq "done" -and $scDpc.recorded_in_roster -eq $true -and $scEnrFinal.status -eq "confirmed") {
-            Write-Pass "checks.yaml scenario (прогін $scRun/2, student-1 + DISC-AI-02): 201 -> 202 -> succeeded -> done/roster -> confirmed."
+            Write-Pass "checks.yaml scenario (ізольований прогін $scRun/2 після /v1/admin/reset, student-1 + DISC-AI-02): 201 -> 202 -> succeeded -> done/roster -> confirmed."
         } else {
-            Write-Fail "Помилка checks.yaml scenario (прогін $scRun/2): enr=$([int]$scEnrRes.StatusCode), reg=$([int]$scRegRes.StatusCode), op=$($scOpSt.status), dpc=$($scDpc.status)/$($scDpc.recorded_in_roster), final=$($scEnrFinal.status)"
+            Write-Fail "Помилка checks.yaml scenario (прогін $scRun/2 після /v1/admin/reset): enr=$([int]$scEnrRes.StatusCode), reg=$([int]$scRegRes.StatusCode), op=$($scOpSt.status), dpc=$($scDpc.status)/$($scDpc.recorded_in_roster), final=$($scEnrFinal.status)"
         }
+    }
+
+    # Перевірка без скидання: повторний запис того самого student-1 на вже підтверджену дисципліну DISC-AI відхиляється за інваріантом С10 (409)
+    $scDupRes = Invoke-WebRequest -Uri "$BaseUrl/v1/enrollments" -Method Post -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer $scTokS1"; "Idempotency-Key" = "checks-sc-dup-$([guid]::NewGuid().ToString('N'))" } -Body '{"group_id":"DISC-AI-02"}' -SkipHttpErrorCheck
+    $scDupBody = (Get-ResponseText $scDupRes) | ConvertFrom-Json
+    if ([int]$scDupRes.StatusCode -eq 409 -and $scDupBody.error_code -eq "duplicate_discipline_enrollment") {
+        Write-Pass "Інваріант С10 без скидання: повторний запис student-1 на підтверджену дисципліну DISC-AI відхилено з HTTP 409 (duplicate_discipline_enrollment)."
+    } else {
+        Write-Fail "Очікувався 409 duplicate_discipline_enrollment при повторі без скидання: status=$([int]$scDupRes.StatusCode), error_code=$($scDupBody.error_code)"
     }
 
     # Повертаємо типову конфігурацію external-sim (SIM_REJECT_SHARE=0.10) для дослідів 15.2 (503/збої/відмова)
@@ -2104,12 +2131,9 @@ console.log(JSON.stringify({
     }
     $okExt = $extFaultOk -and ($null -ne $resExt) -and ($resExt.status -eq "succeeded") -and ($resExt.sim.effects -eq 1) -and ($resExt.db -eq "confirmed|1|1|0")
 
-    # Відновлюємо FAULTS=off на publisher і worker
-    $env:FAULTS = "off"
-    $env:ALLOW_TEST_OVERRIDES = "true"
-    & $DockerExe compose up -d --force-recreate publisher worker | Out-Null
-    Remove-Item Env:FAULTS -ErrorAction SilentlyContinue
-    Remove-Item Env:ALLOW_TEST_OVERRIDES -ErrorAction SilentlyContinue
+    # Очищаємо прапорці відмов на publisher і worker (FAULTS залишається штатним 'on')
+    Remove-Item (Join-Path $RepoRoot "faults/*") -Exclude ".gitkeep" -Force -ErrorAction SilentlyContinue
+    & $DockerExe compose up -d publisher worker | Out-Null
     Start-Sleep -Seconds 2
 
     # 15.2.d Окрема перевірка предметної відмови (rejected -> failed, sim.effects=0, roster=0, notif.failed=1, enrollment=held)
@@ -2459,11 +2483,10 @@ console.log(JSON.stringify({
     Stop-SpawnedClientServer
     Remove-Item (Join-Path $RepoRoot "faults/*") -Exclude ".gitkeep" -Force -ErrorAction SilentlyContinue
     Remove-Item Env:SIM_REJECT_SHARE -ErrorAction SilentlyContinue
-    $env:FAULTS = "off"
-    try { & $DockerExe compose up -d publisher worker external-sim spark-worker-1 | Out-Null } catch {}
-    Write-Info "Повернення середовища у штатно-захищений режим ALLOW_TEST_OVERRIDES=false..."
-    $restored = Set-TestOverridesMode -enable $false
     Remove-Item Env:FAULTS -ErrorAction SilentlyContinue
+    try { & $DockerExe compose up -d publisher worker external-sim ray-worker ray-worker-2 spark-worker-1 | Out-Null } catch {}
+    Write-Info "Повернення середовища у штатно-захищений режим ALLOW_TEST_OVERRIDES=false (FAULTS=on за замовчуванням стенду)..."
+    $restored = Set-TestOverridesMode -enable $false
     if ($restored) {
         Write-Pass "Захищений режим ALLOW_TEST_OVERRIDES=false успішно відновлено."
     } else {

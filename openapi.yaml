@@ -92,24 +92,30 @@ components:
   schemas:
     WebLoginRequest:
       type: object
+      additionalProperties: false
       required: [password]
       anyOf:
         - required: [login]
         - required: [username]
+        - required: [email]
       properties:
         login:
           type: string
+          minLength: 1
           description: Логін користувача (синонім username; наприклад student-1 або staff-1)
         username:
           type: string
+          minLength: 1
           description: Ім'я користувача (синонім login; наприклад student-1 або staff-1)
         email:
           type: string
           format: email
+          minLength: 1
           description: Електронна пошта користувача (альтернативний ідентифікатор входу)
         password:
           type: string
           format: password
+          minLength: 1
 
     WebUserProfile:
       type: object
@@ -199,6 +205,7 @@ components:
       properties:
         group_id:
           type: string
+          minLength: 1
 
     ProblemDetails:
       type: object
@@ -276,10 +283,12 @@ components:
 
     CreateWebEnrollmentRequest:
       type: object
+      additionalProperties: false
       required: [group_id]
       properties:
         group_id:
           type: string
+          minLength: 1
           description: Рядковий ідентифікатор групи вибіркової дисципліни (посилання на discipline_group.id). Поле student_id у тілі заборонено (422).
 
     WebEnrollmentResponse:
@@ -609,14 +618,18 @@ components:
 
     CreateDpcEnrollmentRequest:
       type: object
+      additionalProperties: false
       required: [student_id, group_id]
       properties:
         student_id:
           type: string
+          minLength: 1
         group_id:
           type: string
+          minLength: 1
         request_id:
           type: string
+          format: uuid
         enrollment_id:
           type: string
           format: uuid
@@ -756,7 +769,7 @@ components:
 
     ServiceMetricsResponse:
       type: object
-      required: [service, instance_id, timestamp_utc, configuration, queue_length, in_processing, counters, intervals_ms, littles_law]
+      required: [service, instance_id, timestamp_utc, configuration, queue_length, in_flight, in_processing, rejected, domain_rejected, counters, intervals_ms, littles_law]
       properties:
         service:
           type: string
@@ -771,10 +784,16 @@ components:
           type: integer
         in_flight:
           type: integer
+        max_in_flight_observed:
+          type: integer
         in_processing:
           type: integer
         rejected:
           type: integer
+          description: Кількість відмов через переповнення обмеженої черги (HTTP 429)
+        domain_rejected:
+          type: integer
+          description: Кількість предметних відхилень заявок під час обробки (status = rejected)
         counters:
           type: object
         intervals_ms:
@@ -1600,6 +1619,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Доступ заборонено (потрібен обліковий запис студента)
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
 
   /v1/enrollments/{id}:
     get:
@@ -1614,7 +1639,7 @@ paths:
         - name: id
           in: path
           required: true
-          description: Рядковий UUID запису студента
+          description: Рядковий ідентифікатор запису студента
           schema:
             type: string
         - $ref: "#/components/parameters/XRequestIdHeader"
@@ -1622,6 +1647,12 @@ paths:
       responses:
         "200":
           description: Дані запису на дисципліну
+          headers:
+            ETag:
+              description: Поточна версія запису для оптимістичного блокування
+              schema:
+                type: string
+              example: "\"v2\""
           content:
             application/json:
               schema:
@@ -1640,14 +1671,14 @@ paths:
                 created_at_local: "2026-11-01T14:00:00+02:00"
                 expires_at_local: "2026-11-01T14:15:00+02:00"
                 university_tz: "Europe/Kyiv"
-        "400":
-          description: Ідентифікатор id не є валідним UUID
+        "401":
+          description: Відсутній або недійсний Bearer-токен Web-сесії
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
-        "401":
-          description: Відсутній або недійсний Bearer-токен Web-сесії
+        "403":
+          description: Доступ заборонено (потрібен обліковий запис студента)
           content:
             application/problem+json:
               schema:
@@ -1703,6 +1734,12 @@ paths:
       responses:
         "200":
           description: Групу запису успішно змінено
+          headers:
+            ETag:
+              description: Оновлена версія запису
+              schema:
+                type: string
+              example: "\"v2\""
           content:
             application/json:
               schema:
@@ -1715,6 +1752,12 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "401":
           description: Відсутній або недійсний Bearer-токен Web-сесії
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Доступ заборонено (потрібен обліковий запис студента)
           content:
             application/problem+json:
               schema:
@@ -1778,6 +1821,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Доступ заборонено (потрібен обліковий запис студента)
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Запис студента не знайдено або належить іншому студенту
           content:
@@ -1834,6 +1883,7 @@ paths:
           application/json:
             schema:
               type: object
+              additionalProperties: false
               properties:
                 reason:
                   type: string
@@ -1864,13 +1914,19 @@ paths:
                 expires_at_local: "2026-11-01T14:15:00+02:00"
                 university_tz: "Europe/Kyiv"
         "400":
-          description: Некоректний ідентифікатор
+          description: Некоректний ідентифікатор або синтаксис JSON
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "401":
           description: Відсутній або недійсний Bearer-токен Web-сесії
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Доступ заборонено (потрібен обліковий запис студента)
           content:
             application/problem+json:
               schema:
@@ -1906,6 +1962,12 @@ paths:
                     detail: "Час утримання місця (held) завершився, запис перейшов у стан 'expired' і не підлягає скасуванню."
                     instance: "/v1/enrollments/8f14e45f-ceea-467a-9a38-1b241d45b001/cancel"
                     error_code: "enrollment_expired"
+        "422":
+          description: Тіло запиту не відповідає схемі OpenAPI (некоректний тип кореневого JSON, невідоме поле або некоректний тип reason)
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
 
   /v1/enrollments/{id}/registrations:
     post:
@@ -1987,6 +2049,12 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "401":
           description: Відсутній або недійсний Bearer-токен Web-сесії
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Доступ заборонено (потрібен обліковий запис студента)
           content:
             application/problem+json:
               schema:
@@ -2121,17 +2189,17 @@ paths:
       operationId: closeDisciplineGroup
       tags: [Web]
       summary: Закриття запису на навчальну групу працівником деканату (С10, О3.2 Web)
-      description: "Встановлює прапорець closed = true для групи дисципліни в discipline_group. Доступно виключно персоналу деканату (role = staff за Web Bearer-токеном); звичайний студент отримує 403 Forbidden."
-      x-course: staff-action
+      description: "Встановлює прапорець closed = true для групи дисципліни в discipline_group. Доступно виключно персоналу деканату (role = staff за Web Bearer-токеном); звичайний студент отримує 403 Forbidden. Для автоперевірки staff-action у checks.yaml задано виділену групу DISC-STAFF-CLOSE."
       security:
         - webBearerAuth: []
       parameters:
         - name: id
           in: path
           required: true
-          description: Ідентифікатор групи дисципліни
+          description: Ідентифікатор групи дисципліни (для автоперевірки staff-action виділено DISC-STAFF-CLOSE)
           schema:
             type: string
+          example: "DISC-STAFF-CLOSE"
         - $ref: "#/components/parameters/XRequestIdHeader"
         - $ref: "#/components/parameters/TraceparentHeader"
       requestBody:
@@ -2140,6 +2208,7 @@ paths:
           application/json:
             schema:
               type: object
+              additionalProperties: false
               properties:
                 reason:
                   type: string
@@ -2156,18 +2225,24 @@ paths:
               schema:
                 $ref: "#/components/schemas/WebDisciplineGroup"
               example:
-                id: "DISC-DPC-01"
-                discipline_id: "DISC-DPC"
-                group_code: "01"
-                seats: 25
-                available: 0
-                opens_at: "2026-09-01T06:00:00Z"
+                id: "DISC-STAFF-CLOSE"
+                discipline_id: "DISC-STAFF-TEST"
+                group_code: "STAFF-CLOSE-G1"
+                seats: 10
+                available: 10
+                opens_at: "2025-01-01T08:00:00Z"
                 closes_at: "2027-12-31T20:00:00Z"
-                opens_at_local: "2026-09-01T09:00:00+03:00"
+                opens_at_local: "2025-01-01T10:00:00+02:00"
                 closes_at_local: "2027-12-31T22:00:00+02:00"
                 university_tz: "Europe/Kyiv"
                 closed: true
                 window_active: false
+        "400":
+          description: Синтаксично некоректний JSON у тілі запиту
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "401":
           description: Відсутній або недійсний Bearer-токен Web-сесії
           content:
@@ -2182,6 +2257,12 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Групу не знайдено
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Тіло запиту не відповідає схемі OpenAPI
           content:
             application/problem+json:
               schema:
@@ -2285,14 +2366,22 @@ paths:
               $ref: "#/components/schemas/CreateDpcEnrollmentRequest"
             examples:
               normal:
-                summary: Постановка заявки в чергу РПО
+                summary: Постановка заявки в чергу РПО (UUID генерується сервером автоматично)
                 value:
                   student_id: "student-1"
                   group_id: "DISC-DPC-01"
-                  request_id: "{uuid}"
+              with_request_id:
+                summary: Постановка заявки в чергу РПО із клієнтським UUID request_id
+                value:
+                  student_id: "student-1"
+                  group_id: "DISC-DPC-01"
+                  request_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
       responses:
         "202":
           description: Заявку збережено в БД зі статусом queued і поставлено у внутрішню чергу (або повернено збережену заявку при повторі Idempotency-Key, у тому числі при заповненій черзі)
+          headers:
+            Location:
+              $ref: "#/components/headers/LocationHeader"
           content:
             application/json:
               schema:
@@ -2396,6 +2485,12 @@ paths:
                 queue_wait_ms: 0.92
                 processing_time_ms: 438.06
                 delivery_wait_ms: 94.06
+        "400":
+          description: Некоректний формат UUID у параметрі id
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "401":
           description: Відсутній або недійсний службовий Bearer-токен РПО
           content:
@@ -2537,9 +2632,8 @@ paths:
       operationId: getServiceMetrics
       tags: [DPC]
       summary: Метрики черги, перцентилі p50/p95/p99 та перевірка закону Літтла L = lambda * W (О1.5, Д1.2 РПО)
-      description: Повертає детальний JSON-звіт метрик черги та часу обробки.
-      security:
-        - bearerAuth: []
+      description: Публічний службовий маршрут метрик черги та часу обробки у форматі JSON.
+      security: []
       responses:
         "200":
           description: Знімок метрик у форматі JSON
@@ -2556,19 +2650,25 @@ paths:
                   queue_engine: "custom_monitor"
                   queue_capacity: 100
                   workers: 3
+                  in_flight_limit: 3
+                  dpc_execution_backend: "ray"
+                  resource_mode: "locked"
+                  receiver_delay_ms: 0
                   unsafe_mode: false
                   allow_test_overrides: false
                   is_shutting_down: false
                 queue_length: 0
                 in_flight: 0
+                max_in_flight_observed: 3
                 in_processing: 0
-                rejected: 5
+                rejected: 12
+                domain_rejected: 5
                 counters:
                   total_accepted: 100
                   total_done: 95
                   total_rejected: 5
                   total_failed: 0
-                  total_429_too_many_requests: 0
+                  total_429_too_many_requests: 12
                   monotonic_order_violations: 0
                 intervals_ms:
                   queue_wait_ms:
@@ -2614,12 +2714,6 @@ paths:
                   independent_discrepancy_pct: 1.23
                   max_queue_length_observed: 15
                   queue_is_bounded: true
-        "401":
-          description: Відсутній або недійсний Bearer-токен
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
 
   /v1/compute:
     post:
@@ -2644,7 +2738,7 @@ paths:
             schema:
               $ref: "#/components/schemas/ComputeRequest"
             examples:
-              default_local:
+              normal:
                 summary: Паралельне обчислення методу трапецій у режимі локальних сум (local)
                 value:
                   a: 0.0

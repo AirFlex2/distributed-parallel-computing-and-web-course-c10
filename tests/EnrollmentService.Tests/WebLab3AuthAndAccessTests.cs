@@ -142,9 +142,10 @@ public sealed partial class E2EHttpEndpointTests
 
         foreach (var webClient in new[] { studentClient, staffClient })
         {
-            Assert.Equal(HttpStatusCode.Unauthorized, (await webClient.GetAsync("/metrics")).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await webClient.GetAsync("/metrics")).StatusCode);
             Assert.Equal(HttpStatusCode.Unauthorized, (await webClient.PostAsync("/v1/admin/reset", null)).StatusCode);
             Assert.Equal(HttpStatusCode.Unauthorized, (await webClient.GetAsync("/v1/group-seats")).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await webClient.GetAsync("/v1/decanate-roster")).StatusCode);
 
             using var recvReq = new HttpRequestMessage(HttpMethod.Post, "/v1/internal/ray-effect-receiver")
             {

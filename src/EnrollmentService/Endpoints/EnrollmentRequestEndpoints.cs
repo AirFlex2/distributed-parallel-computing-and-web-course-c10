@@ -48,13 +48,13 @@ public static class EnrollmentRequestEndpoints
             if (httpContext.Request.Headers.TryGetValue("Idempotency-Key", out var ikHeader) && !string.IsNullOrWhiteSpace(ikHeader))
             {
                 idempotencyKey = ikHeader.ToString().Trim();
-                if (idempotencyKey.Length > 128)
+                if (idempotencyKey.Length > 128 || idempotencyKey.Contains('\0'))
                 {
                     return ProblemDetailsMapper.CreateProblemResult(
                         httpContext, opts,
                         StatusCodes.Status400BadRequest,
                         "Некоректний заголовок Idempotency-Key",
-                        "Довжина заголовка Idempotency-Key перевищує допустимий ліміт 128 символів.",
+                        "Заголовок Idempotency-Key перевищує ліміт 128 символів або містить заборонені керуючі символи.",
                         "invalid_idempotency_key");
                 }
             }

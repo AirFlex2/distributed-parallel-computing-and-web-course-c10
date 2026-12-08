@@ -44,6 +44,16 @@ public static class ComputeEndpoints
                         "Очікується кореневий JSON-об'єкт.",
                         "invalid_json_syntax");
                 }
+
+                if (HttpPayloadHelper.ContainsNulChar(doc.RootElement))
+                {
+                    return ProblemDetailsMapper.CreateProblemResult(
+                        context, opts,
+                        StatusCodes.Status400BadRequest,
+                        "Некоректний символ у JSON",
+                        "Тіло запиту не може містити NUL-символ (\\u0000).",
+                        "invalid_character");
+                }
             }
             catch (JsonException ex)
             {

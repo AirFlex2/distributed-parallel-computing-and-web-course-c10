@@ -10,13 +10,21 @@ web:
   items:
     - О1.5   # Список із курсором (GET /v1/enrollments?limit=...&cursor=...)
     - О1.6   # Система, /health, журнал JSON
+    - Д1.1   # Правило за часом — чиста функція вікна запису [opens_at, closes_at) та модульні тести меж
+    - Д1.2   # Працездатний клієнт іншою мовою (JavaScript / Fetch API у client/api.js)
+    - Д1.3   # Правило RFC 9457 (Problem Details) як автоматичний контрактний тест
     - Д1.4   # traceparent -> trace_id у структурованому журналі JSON
+    - Д1.5   # Точні величини (decimal / numeric(3,1) ЄКТС), UTC та Europe/Kyiv
     - О2.3   # Повтор після втраченої відповіді (/faults/after_commit_before_response)
     - О2.4   # Повторні спроби в клієнті (exponential backoff + jitter + Retry-After)
     - О3.3   # Захист браузерних запитів (явний CORS Allow-Origin без * та префлайт OPTIONS)
     - О3.4   # Сценарії входу, доступу та виходу в клієнті (POST /v1/auth/login, /v1/me, /v1/auth/logout)
     - О4.4   # Повторне доставлення, ідемпотентність, відмова після зовнішнього кроку та 503 без втрати чи дублікатів
     - О4.5   # UI для асинхронних операцій: 202, опитування з урахуванням Retry-After, фінальний стан і помилки
+  roles:
+    staff-action:
+      method: POST
+      path: /v1/groups/DISC-STAFF-CLOSE/close
   instances:
     app-a: "http://localhost:8001"
     app-b: "http://localhost:8002"
@@ -43,6 +51,9 @@ dpc:
   base: http://localhost:8000
   items:
     - О1.5   # Час виконання, перцентилі p50/p95/p99 та метрики черги Літтла
+    - Д1.1   # Дві моделі виконання воркерів (async_tasks та dedicated_threads)
+    - Д1.2   # Закон Літтла L = lambda * W (точний часовий інтеграл + незалежний семплер 100 мс)
+    - Д1.3   # Власна обмежена черга на Monitor.Wait/PulseAll (MonitorRequestQueue) і порівняння із Channel
     - Д1.4   # Graceful Shutdown (SIGTERM) із вивантаженням повної черги
     - О2.2   # Дослідження точності чисельного інтегрування (n та 2n)
     - О3.2   # Обмеження кількості незавершених задач (IN_FLIGHT_LIMIT)

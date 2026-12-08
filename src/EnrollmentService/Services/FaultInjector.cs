@@ -38,6 +38,7 @@ public static class FaultInjector
 
         StructuredJsonLogger.LogEvent(options.InstanceId, "fault.hit", new Dictionary<string, object?>
         {
+            ["place"] = AfterCommitBeforeResponseFaultName,
             ["fault"] = AfterCommitBeforeResponseFaultName,
             ["enrollment_id"] = enrollmentId.ToString("D"),
             ["student_id"] = studentId,
@@ -67,6 +68,7 @@ public static class FaultInjector
 
         StructuredJsonLogger.LogEvent(options.InstanceId, "fault.hit", new Dictionary<string, object?>
         {
+            ["place"] = AfterEffectBeforeAckFaultName,
             ["fault"] = AfterEffectBeforeAckFaultName,
             ["request_id"] = requestId.ToString("D"),
             ["student_id"] = studentId
@@ -94,6 +96,7 @@ public static class FaultInjector
 
         StructuredJsonLogger.LogEvent(options.InstanceId, "fault.hit", new Dictionary<string, object?>
         {
+            ["place"] = PublisherBeforeSendFaultName,
             ["fault"] = PublisherBeforeSendFaultName,
             ["event_id"] = eventId.ToString("D"),
             ["batch_count"] = batchCount
@@ -123,6 +126,7 @@ public static class FaultInjector
 
         StructuredJsonLogger.LogEvent(options.InstanceId, "fault.hit", new Dictionary<string, object?>
         {
+            ["place"] = AfterExternalBeforeCommitFaultName,
             ["fault"] = AfterExternalBeforeCommitFaultName,
             ["operation_id"] = operationId.ToString("D"),
             ["event_id"] = eventId.ToString("D"),

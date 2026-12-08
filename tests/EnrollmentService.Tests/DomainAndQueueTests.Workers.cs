@@ -17,42 +17,51 @@ namespace EnrollmentService.Tests;
 
 public sealed partial class DomainAndQueueTests
 {
-    // Д1.4: Перевірка обов'язкового Bearer-токена для /metrics та /v1/groups/{id}/close
+    // О1.5 / О3.1: Публічні службові маршрути (/health, /metrics) доступні без токена,
+    // а предметні /v1/* маршрути вимагають дійсний Bearer-токен.
     [Fact]
-    public async Task BearerAuthMiddleware_EnforcesTokenOnMetricsAndGroupClose()
+    public async Task BearerAuthMiddleware_EnforcesTokenOnProtectedRoutesAndAllowsPublicMetrics()
     {
         var opts = new ServiceOptions { ApiAuthToken = "test-token-123" };
         var nextCalled = false;
         RequestDelegate next = (ctx) => { nextCalled = true; return Task.CompletedTask; };
         var middleware = new BearerAuthMiddleware(next, opts);
 
-        // 1. /metrics без токена -> 401 Unauthorized
+        // 1. /metrics без токена -> публічний службовий маршрут (РПО О1.5)
         var ctx1 = new DefaultHttpContext();
         ctx1.Request.Path = "/metrics";
         ctx1.Response.Body = new MemoryStream();
         await middleware.InvokeAsync(ctx1);
-        Assert.False(nextCalled);
-        Assert.Equal(StatusCodes.Status401Unauthorized, ctx1.Response.StatusCode);
+        Assert.True(nextCalled);
 
-        // 2. /metrics з недійсним токеном -> 401 Unauthorized
+        // 2. /v1/group-seats без токена -> 401 Unauthorized
         nextCalled = false;
         var ctx2 = new DefaultHttpContext();
-        ctx2.Request.Path = "/metrics";
-        ctx2.Request.Headers.Authorization = "Bearer wrong-token";
+        ctx2.Request.Path = "/v1/group-seats";
         ctx2.Response.Body = new MemoryStream();
         await middleware.InvokeAsync(ctx2);
         Assert.False(nextCalled);
         Assert.Equal(StatusCodes.Status401Unauthorized, ctx2.Response.StatusCode);
 
-        // 3. /metrics з валідним токеном -> доступ дозволено (виклик наступного middleware)
+        // 3. /v1/group-seats з недійсним токеном -> 401 Unauthorized
+        nextCalled = false;
+        var ctx2b = new DefaultHttpContext();
+        ctx2b.Request.Path = "/v1/group-seats";
+        ctx2b.Request.Headers.Authorization = "Bearer wrong-token";
+        ctx2b.Response.Body = new MemoryStream();
+        await middleware.InvokeAsync(ctx2b);
+        Assert.False(nextCalled);
+        Assert.Equal(StatusCodes.Status401Unauthorized, ctx2b.Response.StatusCode);
+
+        // 4. /v1/group-seats з валідним DPC-токеном -> доступ дозволено
         nextCalled = false;
         var ctx3 = new DefaultHttpContext();
-        ctx3.Request.Path = "/metrics";
+        ctx3.Request.Path = "/v1/group-seats";
         ctx3.Request.Headers.Authorization = "Bearer test-token-123";
         await middleware.InvokeAsync(ctx3);
         Assert.True(nextCalled);
 
-        // 4. /v1/groups/DISC-01/close без токена -> 401 Unauthorized
+        // 5. /v1/groups/DISC-01/close без токена -> 401 Unauthorized
         nextCalled = false;
         var ctx4 = new DefaultHttpContext();
         ctx4.Request.Path = "/v1/groups/DISC-01/close";
@@ -61,7 +70,7 @@ public sealed partial class DomainAndQueueTests
         Assert.False(nextCalled);
         Assert.Equal(StatusCodes.Status401Unauthorized, ctx4.Response.StatusCode);
 
-        // 5. /health без токена -> доступ дозволено без автентифікації
+        // 6. /health без токена -> доступ дозволено без автентифікації
         nextCalled = false;
         var ctx5 = new DefaultHttpContext();
         ctx5.Request.Path = "/health";

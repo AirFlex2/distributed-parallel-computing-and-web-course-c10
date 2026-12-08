@@ -34,7 +34,15 @@ public sealed class ServiceOptions
     public int AuthTokenTtlMinutes { get; set; } = 120;
     public string DemoStudentPassword { get; set; } = "StudentPass2026!";
     public string DemoStaffPassword { get; set; } = "StaffPass2026!";
-    public string[] AllowedOrigins { get; set; } = new[] { "http://localhost:3000", "http://127.0.0.1:3000" };
+    public string[] AllowedOrigins { get; set; } = new[]
+    {
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:8081",
+        "http://127.0.0.1:8081",
+        "http://localhost:8083",
+        "http://127.0.0.1:8083"
+    };
 
     // РПО ЛР3 (О3.1–О3.4): Ray-кластер, обмеження кількості незавершених задач (IN_FLIGHT_LIMIT) та внутрішній приймач ефектів
     private int? _inFlightLimit;
@@ -43,7 +51,9 @@ public sealed class ServiceOptions
         get => _inFlightLimit ?? Math.Max(1, Workers);
         set => _inFlightLimit = value > 0 ? value : null;
     }
+    public string ResourceMode { get; set; } = "locked";
     public string DpcExecutionBackend { get; set; } = "ray";
+    public int ReceiverDelayMs { get; set; } = 0;
     public string RayDispatcherUrl { get; set; } = string.Empty;
     public int RayTaskMaxRetries { get; set; } = 3;
     public string InternalReceiverUrl { get; set; } = "http://app-a:8080/v1/internal/ray-effect-receiver";
@@ -68,14 +78,48 @@ public sealed class ServiceOptions
     public static ServiceOptions FromConfiguration(IConfiguration config)
     {
         var options = new ServiceOptions();
-        options.InstanceId = config["INSTANCE_ID"] ?? options.InstanceId;
+        options.InstanceId = FirstNonEmpty(config["INSTANCE_ID"], config["INSTANCE"]) ?? options.InstanceId;
         options.DbConnectionString = config["DB_CONNECTION_STRING"] ?? options.DbConnectionString;
-        options.ApiAuthToken = config["API_AUTH_TOKEN"] ?? options.ApiAuthToken;
+
+        string? apiAuthToken = config["API_AUTH_TOKEN"]?.Trim();
+        string? apiToken = config["API_TOKEN"]?.Trim();
+        if (!string.IsNullOrWhiteSpace(apiToken) &&
+            (string.IsNullOrWhiteSpace(apiAuthToken) ||
+             string.Equals(apiAuthToken, "secret-c10-token-2026", StringComparison.Ordinal)))
+        {
+            options.ApiAuthToken = apiToken;
+        }
+        else if (!string.IsNullOrWhiteSpace(apiAuthToken))
+        {
+            options.ApiAuthToken = apiAuthToken;
+        }
 
         if (int.TryParse(config["QUEUE_CAPACITY"], out var qc)) options.QueueCapacity = qc;
         if (int.TryParse(config["WORKERS"], out var w)) options.Workers = w;
         if (bool.TryParse(config["ALLOW_TEST_OVERRIDES"], out var ato)) options.AllowTestOverrides = ato;
-        if (bool.TryParse(config["UNSAFE_MODE"], out var um)) options.UnsafeMode = options.AllowTestOverrides && um;
+
+        bool requestedUnsafe = false;
+        if (bool.TryParse(config["UNSAFE_MODE"], out var um) && um)
+        {
+            requestedUnsafe = true;
+        }
+
+        string? resourceModeRaw = config["RESOURCE_MODE"]?.Trim().ToLowerInvariant();
+        if (!string.IsNullOrEmpty(resourceModeRaw))
+        {
+            if (resourceModeRaw is not ("locked" or "unprotected"))
+            {
+                throw new InvalidOperationException(
+                    $"Некоректне значення RESOURCE_MODE='{config["RESOURCE_MODE"]}'. Допустимі значення: 'locked' або 'unprotected'.");
+            }
+            if (string.Equals(resourceModeRaw, "unprotected", StringComparison.Ordinal))
+            {
+                requestedUnsafe = true;
+            }
+        }
+
+        options.UnsafeMode = options.AllowTestOverrides && requestedUnsafe;
+        options.ResourceMode = options.UnsafeMode ? "unprotected" : "locked";
 
         options.ExecutionModel = config["EXECUTION_MODEL"] ?? options.ExecutionModel;
         options.QueueEngine = config["QUEUE_ENGINE"] ?? options.QueueEngine;
@@ -97,8 +141,9 @@ public sealed class ServiceOptions
                 || string.Equals(faultsRaw, "1", StringComparison.OrdinalIgnoreCase);
         }
 
-        if (!string.IsNullOrWhiteSpace(config["FAULTS_DIR"]))
-            options.FaultsDirectory = config["FAULTS_DIR"]!.Trim();
+        string? faultsDir = FirstNonEmpty(config["FAULTS_DIR"], config["FAULT_DIR"]);
+        if (faultsDir != null)
+            options.FaultsDirectory = faultsDir;
 
         if (double.TryParse(config["COMPUTE_MODEL_A"], NumberStyles.Float, CultureInfo.InvariantCulture, out var modelA) && modelA >= 0)
             options.ComputeModelA = modelA;
@@ -118,18 +163,24 @@ public sealed class ServiceOptions
         if (!string.IsNullOrWhiteSpace(config["DEMO_STAFF_PASSWORD"]))
             options.DemoStaffPassword = config["DEMO_STAFF_PASSWORD"]!.Trim();
 
+        var parsedOrigins = new List<string>();
         string? corsRaw = config["CORS_ALLOWED_ORIGINS"];
         if (!string.IsNullOrWhiteSpace(corsRaw))
         {
-            var parsedOrigins = corsRaw
-                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Where(o => !string.Equals(o, "*", StringComparison.Ordinal))
+            parsedOrigins.AddRange(ParseOrigins(corsRaw));
+        }
+
+        string? clientOriginRaw = config["CLIENT_ORIGIN"];
+        if (!string.IsNullOrWhiteSpace(clientOriginRaw))
+        {
+            parsedOrigins.AddRange(ParseOrigins(clientOriginRaw));
+        }
+
+        if (parsedOrigins.Count > 0)
+        {
+            options.AllowedOrigins = parsedOrigins
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
-            if (parsedOrigins.Length > 0)
-            {
-                options.AllowedOrigins = parsedOrigins;
-            }
         }
 
         if (int.TryParse(config["IN_FLIGHT_LIMIT"], out var inFlightLimit) && inFlightLimit > 0)
@@ -142,6 +193,19 @@ public sealed class ServiceOptions
         }
 
         string? dpcBackendRaw = config["DPC_EXECUTION_BACKEND"]?.Trim().ToLowerInvariant();
+        string? executionRaw = config["EXECUTION"]?.Trim().ToLowerInvariant();
+        string? resolvedBackend = null;
+
+        if (!string.IsNullOrEmpty(executionRaw))
+        {
+            if (executionRaw is not ("local" or "ray"))
+            {
+                throw new InvalidOperationException(
+                    $"Некоректне значення EXECUTION='{config["EXECUTION"]}'. Допустимі значення: 'local' або 'ray'.");
+            }
+            resolvedBackend = executionRaw;
+        }
+
         if (!string.IsNullOrEmpty(dpcBackendRaw))
         {
             if (dpcBackendRaw is not ("local" or "ray"))
@@ -149,8 +213,19 @@ public sealed class ServiceOptions
                 throw new InvalidOperationException(
                     $"Некоректне значення DPC_EXECUTION_BACKEND='{config["DPC_EXECUTION_BACKEND"]}'. Допустимі значення: 'local' або 'ray'.");
             }
-            options.DpcExecutionBackend = dpcBackendRaw;
+            if (resolvedBackend == null || !string.Equals(dpcBackendRaw, "ray", StringComparison.Ordinal))
+            {
+                resolvedBackend = dpcBackendRaw;
+            }
         }
+
+        if (resolvedBackend != null)
+        {
+            options.DpcExecutionBackend = resolvedBackend;
+        }
+
+        if (int.TryParse(config["RECEIVER_DELAY_MS"], out var receiverDelayMs) && receiverDelayMs >= 0)
+            options.ReceiverDelayMs = Math.Min(receiverDelayMs, 30000);
 
         if (!string.IsNullOrWhiteSpace(config["RAY_DISPATCHER_URL"]))
             options.RayDispatcherUrl = config["RAY_DISPATCHER_URL"]!.Trim().TrimEnd('/');
@@ -209,4 +284,20 @@ public sealed class ServiceOptions
 
         return options;
     }
+
+    private static string? FirstNonEmpty(params string?[] values)
+    {
+        foreach (var value in values)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                return value.Trim();
+            }
+        }
+        return null;
+    }
+
+    private static IEnumerable<string> ParseOrigins(string raw)
+        => raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+              .Where(o => !string.Equals(o, "*", StringComparison.Ordinal));
 }

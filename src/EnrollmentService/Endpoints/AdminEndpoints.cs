@@ -20,6 +20,7 @@ public static class AdminEndpoints
             [FromQuery] int? inFlightLimit,
             [FromQuery] int? slowCallMinMs,
             [FromQuery] int? slowCallMaxMs,
+            [FromQuery] int? receiverDelayMs,
             ServiceOptions opts,
             MetricsCollector metrics,
             IBoundedRequestQueue queue,
@@ -78,6 +79,11 @@ public static class AdminEndpoints
                 if (slowCallMaxMs.HasValue && slowCallMaxMs.Value >= opts.SlowCallMinMs)
                 {
                     opts.SlowCallMaxMs = slowCallMaxMs.Value;
+                }
+
+                if (receiverDelayMs.HasValue && receiverDelayMs.Value >= 0)
+                {
+                    opts.ReceiverDelayMs = Math.Min(receiverDelayMs.Value, 30000);
                 }
             }
 

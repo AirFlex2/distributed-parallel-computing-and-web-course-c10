@@ -7,6 +7,11 @@ namespace EnrollmentService.Endpoints;
 
 public static class GroupEndpoints
 {
+    private static readonly HashSet<string> CloseGroupAllowedFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "reason"
+    };
+
     public static IEndpointRouteBuilder MapGroupEndpoints(this IEndpointRouteBuilder app)
     {
         // Закриття запису на групу працівником деканату (Web С10, О3.2: виключно роль 'staff')
@@ -19,6 +24,23 @@ public static class GroupEndpoints
             if (!RequestIdentity.TryRequireStaffRole(ctx, opts, out _, out var roleProblem))
             {
                 return roleProblem!;
+            }
+
+            var (_, bodyProblem, _) = await HttpPayloadHelper.ReadAndValidateOptionalObjectAsync<CloseGroupRequestDto>(
+                ctx, opts, CloseGroupAllowedFields, CloseGroupAllowedFields);
+            if (bodyProblem != null)
+            {
+                return bodyProblem;
+            }
+
+            if (string.IsNullOrWhiteSpace(id) || id.Contains('\0'))
+            {
+                return ProblemDetailsMapper.CreateProblemResult(
+                    ctx, opts,
+                    StatusCodes.Status404NotFound,
+                    "Групу дисципліни не знайдено",
+                    $"Група з ідентифікатором '{id}' не існує.",
+                    "group_not_found");
             }
 
             var group = await groupRepo.CloseGroupAsync(id, ctx.RequestAborted);
@@ -56,6 +78,16 @@ public static class GroupEndpoints
             GroupRepository groupRepo,
             ServiceOptions opts) =>
         {
+            if (string.IsNullOrWhiteSpace(id) || id.Contains('\0'))
+            {
+                return ProblemDetailsMapper.CreateProblemResult(
+                    ctx, opts,
+                    StatusCodes.Status404NotFound,
+                    "Навчальну групу не знайдено",
+                    $"Група з ідентифікатором '{id}' не існує.",
+                    "group_not_found");
+            }
+
             var seats = await groupRepo.GetGroupSeatsByIdAsync(id, ctx.RequestAborted);
             if (seats == null)
             {
@@ -84,20 +116,45 @@ public static class GroupEndpoints
             DecanateRepository decanateRepo,
             ServiceOptions opts) =>
         {
+            foreach (var kvp in ctx.Request.Query)
+            {
+                if (!string.Equals(kvp.Key, "group_id", StringComparison.Ordinal) &&
+                    !string.Equals(kvp.Key, "student_id", StringComparison.Ordinal) &&
+                    !string.Equals(kvp.Key, "request_id", StringComparison.Ordinal))
+                {
+                    return ProblemDetailsMapper.CreateProblemResult(
+                        ctx, opts,
+                        StatusCodes.Status400BadRequest,
+                        "Непідтримуваний параметр запиту",
+                        $"Параметр запиту '{kvp.Key}' не підтримується маршрутом GET /v1/decanate-roster.",
+                        "invalid_query_parameter");
+                }
+
+                if (kvp.Value.Any(v => v != null && v.Contains('\0')))
+                {
+                    return ProblemDetailsMapper.CreateProblemResult(
+                        ctx, opts,
+                        StatusCodes.Status400BadRequest,
+                        "Некоректний символ у параметрі запиту",
+                        $"Параметр '{kvp.Key}' містить заборонений NUL-символ.",
+                        "invalid_query_parameter");
+                }
+            }
+
             string? groupId = ctx.Request.Query["group_id"].FirstOrDefault();
             string? studentId = ctx.Request.Query["student_id"].FirstOrDefault();
-            string? requestIdRaw = ctx.Request.Query["request_id"].FirstOrDefault();
 
             Guid? requestIdFilter = null;
-            if (!string.IsNullOrWhiteSpace(requestIdRaw))
+            if (ctx.Request.Query.ContainsKey("request_id"))
             {
-                if (!Guid.TryParse(requestIdRaw, out Guid parsedReqId))
+                string? requestIdRaw = ctx.Request.Query["request_id"].FirstOrDefault();
+                if (string.IsNullOrWhiteSpace(requestIdRaw) || !Guid.TryParse(requestIdRaw, out Guid parsedReqId))
                 {
                     return ProblemDetailsMapper.CreateProblemResult(
                         ctx, opts,
                         StatusCodes.Status400BadRequest,
                         "Некоректний параметр request_id",
-                        "Параметр request_id має бути коректним UUID.",
+                        "Параметр request_id має бути непорожнім коректним UUID.",
                         "invalid_request_id");
                 }
                 requestIdFilter = parsedReqId;

@@ -12,6 +12,11 @@ namespace EnrollmentService.Endpoints;
 
 public static class EnrollmentEndpoints
 {
+    private static readonly HashSet<string> CancelAllowedFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "reason"
+    };
+
     public static IEndpointRouteBuilder MapEnrollmentEndpoints(this IEndpointRouteBuilder app)
     {
         // Довідковий маршрут: список студентів у БД із захистом персональних даних (Web О1.4, О3.1, О3.2)
@@ -52,7 +57,13 @@ public static class EnrollmentEndpoints
 
             if (ctx.Request.Query.TryGetValue("student_id", out var filterStudent) && !string.IsNullOrWhiteSpace(filterStudent))
             {
-                var s = await enrollmentRepo.GetStudentByIdAsync(filterStudent.ToString().Trim(), ctx.RequestAborted);
+                string trimmedStudentId = filterStudent.ToString().Trim();
+                if (trimmedStudentId.Contains('\0'))
+                {
+                    return Results.Ok(new { items = Array.Empty<WebStudentDto>() });
+                }
+
+                var s = await enrollmentRepo.GetStudentByIdAsync(trimmedStudentId, ctx.RequestAborted);
                 var items = s != null
                     ? new[] { new WebStudentDto(s.Id, s.Email, s.FullName, s.MaxDisciplines, s.ActiveCount, s.ActiveEcts, EnrollmentDomainRules.MaxSemesterEcts) }
                     : Array.Empty<WebStudentDto>();
@@ -84,7 +95,7 @@ public static class EnrollmentEndpoints
             bool isStaff = string.Equals(webUser!.Role, "staff", StringComparison.Ordinal);
             string callerStudentId = webUser.StudentId ?? webUser.UserId;
 
-            if (!isStaff && !string.Equals(id, callerStudentId, StringComparison.Ordinal))
+            if (string.IsNullOrWhiteSpace(id) || id.Contains('\0') || (!isStaff && !string.Equals(id, callerStudentId, StringComparison.Ordinal)))
             {
                 return ProblemDetailsMapper.CreateProblemResult(
                     ctx, opts,
@@ -122,9 +133,9 @@ public static class EnrollmentEndpoints
             ServiceOptions opts) =>
         {
             int limit = 20;
-            if (ctx.Request.Query.TryGetValue("limit", out var limitVals) && !string.IsNullOrWhiteSpace(limitVals))
+            if (ctx.Request.Query.TryGetValue("limit", out var limitVals))
             {
-                if (!int.TryParse(limitVals.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out limit) || limit < 1 || limit > 50)
+                if (string.IsNullOrWhiteSpace(limitVals) || !int.TryParse(limitVals.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out limit) || limit < 1 || limit > 50)
                 {
                     return ProblemDetailsMapper.CreateProblemResult(
                         ctx, opts,
@@ -137,6 +148,15 @@ public static class EnrollmentEndpoints
 
             string? cursorRaw = ctx.Request.Query["after"].FirstOrDefault()
                 ?? ctx.Request.Query["cursor"].FirstOrDefault();
+            if (cursorRaw != null && cursorRaw.Contains('\0'))
+            {
+                return ProblemDetailsMapper.CreateProblemResult(
+                    ctx, opts,
+                    StatusCodes.Status400BadRequest,
+                    "Некоректний курсор",
+                    "Курсор містить заборонений NUL-символ.",
+                    "invalid_cursor");
+            }
 
             bool includeTest = opts.AllowTestOverrides
                 && bool.TryParse(ctx.Request.Query["include_test"].FirstOrDefault(), out var incTest)
@@ -173,13 +193,13 @@ public static class EnrollmentEndpoints
             }
 
             string idempotencyKey = ikHeader.ToString().Trim();
-            if (idempotencyKey.Length > 128)
+            if (idempotencyKey.Length > 128 || idempotencyKey.Contains('\0'))
             {
                 return ProblemDetailsMapper.CreateProblemResult(
                     ctx, opts,
                     StatusCodes.Status400BadRequest,
                     "Некоректний заголовок Idempotency-Key",
-                    "Довжина ключа Idempotency-Key не може перевищувати 128 символів.",
+                    "Довжина ключа Idempotency-Key не може перевищувати 128 символів або містити керуючі NUL-символи.",
                     "invalid_idempotency_key");
             }
 
@@ -226,9 +246,9 @@ public static class EnrollmentEndpoints
             }
 
             int limit = 10;
-            if (ctx.Request.Query.TryGetValue("limit", out var limitVals) && !string.IsNullOrWhiteSpace(limitVals))
+            if (ctx.Request.Query.TryGetValue("limit", out var limitVals))
             {
-                if (!int.TryParse(limitVals.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out limit) || limit < 1 || limit > 50)
+                if (string.IsNullOrWhiteSpace(limitVals) || !int.TryParse(limitVals.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out limit) || limit < 1 || limit > 50)
                 {
                     return ProblemDetailsMapper.CreateProblemResult(
                         ctx, opts,
@@ -241,6 +261,15 @@ public static class EnrollmentEndpoints
 
             string? cursorRaw = ctx.Request.Query["cursor"].FirstOrDefault()
                 ?? ctx.Request.Query["after"].FirstOrDefault();
+            if (cursorRaw != null && cursorRaw.Contains('\0'))
+            {
+                return ProblemDetailsMapper.CreateProblemResult(
+                    ctx, opts,
+                    StatusCodes.Status400BadRequest,
+                    "Некоректний курсор",
+                    "Курсор містить заборонений NUL-символ.",
+                    "invalid_cursor");
+            }
 
             var result = await enrollmentService.GetStudentEnrollmentsAsync(studentId, limit, cursorRaw, ctx.RequestAborted);
             if (!result.IsSuccess)
@@ -263,14 +292,15 @@ public static class EnrollmentEndpoints
                 return userHeaderProblem!;
             }
 
+            // Web О3.2: чужий і неіснуючий об'єкт (зокрема не-UUID рядок) мають повертати ідентичний 404 Not Found
             if (!Guid.TryParse(id, out var enrollmentGuid))
             {
                 return ProblemDetailsMapper.CreateProblemResult(
                     ctx, opts,
-                    StatusCodes.Status400BadRequest,
-                    "Некоректний ідентифікатор запису",
-                    "Параметр id має бути валідним UUID.",
-                    "invalid_enrollment_id");
+                    StatusCodes.Status404NotFound,
+                    "Запис не знайдено",
+                    $"Запис із ідентифікатором '{id}' не знайдено.",
+                    "enrollment_not_found");
             }
 
             var result = await enrollmentService.GetEnrollmentByIdAsync(callerStudentId, enrollmentGuid, ctx.RequestAborted);
@@ -295,6 +325,12 @@ public static class EnrollmentEndpoints
                 return userHeaderProblem!;
             }
 
+            var (dto, problemResult) = await HttpPayloadHelper.ReadAndValidateAsync<PatchWebEnrollmentDto>(ctx, opts);
+            if (problemResult != null)
+            {
+                return problemResult;
+            }
+
             if (!Guid.TryParse(id, out var enrollmentGuid))
             {
                 return ProblemDetailsMapper.CreateProblemResult(
@@ -303,12 +339,6 @@ public static class EnrollmentEndpoints
                     "Некоректний ідентифікатор запису",
                     "Параметр id має бути валідним UUID.",
                     "invalid_enrollment_id");
-            }
-
-            var (dto, problemResult) = await HttpPayloadHelper.ReadAndValidateAsync<PatchWebEnrollmentDto>(ctx, opts);
-            if (problemResult != null)
-            {
-                return problemResult;
             }
 
             string? ifMatchHeader = ctx.Request.Headers.IfMatch.FirstOrDefault();
@@ -370,6 +400,13 @@ public static class EnrollmentEndpoints
                 return userHeaderProblem!;
             }
 
+            var (_, bodyProblem, _) = await HttpPayloadHelper.ReadAndValidateOptionalObjectAsync<CancelWebEnrollmentDto>(
+                ctx, opts, CancelAllowedFields, CancelAllowedFields);
+            if (bodyProblem != null)
+            {
+                return bodyProblem;
+            }
+
             if (!Guid.TryParse(id, out var enrollmentGuid))
             {
                 return ProblemDetailsMapper.CreateProblemResult(
@@ -419,6 +456,27 @@ public static class EnrollmentEndpoints
                 return userHeaderProblem!;
             }
 
+            string? idempotencyKey = null;
+            if (ctx.Request.Headers.TryGetValue("Idempotency-Key", out var ikHeader) && !string.IsNullOrWhiteSpace(ikHeader))
+            {
+                idempotencyKey = ikHeader.ToString().Trim();
+                if (idempotencyKey.Length > 128 || idempotencyKey.Contains('\0'))
+                {
+                    return ProblemDetailsMapper.CreateProblemResult(
+                        ctx, opts,
+                        StatusCodes.Status400BadRequest,
+                        "Некоректний заголовок Idempotency-Key",
+                        "Заголовок Idempotency-Key перевищує ліміт 128 символів або містить керуючі NUL-символи.",
+                        "invalid_idempotency_key");
+                }
+            }
+
+            var (_, bodyProblem, canonicalBody) = await HttpPayloadHelper.ReadAndValidateOptionalObjectAsync<JsonElement>(ctx, opts);
+            if (bodyProblem != null)
+            {
+                return bodyProblem;
+            }
+
             if (!Guid.TryParse(id, out var enrollmentGuid))
             {
                 return ProblemDetailsMapper.CreateProblemResult(
@@ -429,61 +487,9 @@ public static class EnrollmentEndpoints
                     "invalid_enrollment_id");
             }
 
-            string? idempotencyKey = null;
-            if (ctx.Request.Headers.TryGetValue("Idempotency-Key", out var ikHeader) && !string.IsNullOrWhiteSpace(ikHeader))
-            {
-                idempotencyKey = ikHeader.ToString().Trim();
-                if (idempotencyKey.Length > 128)
-                {
-                    return ProblemDetailsMapper.CreateProblemResult(
-                        ctx, opts,
-                        StatusCodes.Status400BadRequest,
-                        "Некоректний заголовок Idempotency-Key",
-                        "Довжина заголовка Idempotency-Key перевищує допустимий ліміт 128 символів.",
-                        "invalid_idempotency_key");
-                }
-            }
-
             if (string.Equals(opts.RegistrationExecutionMode, "kafka_outbox", StringComparison.OrdinalIgnoreCase))
             {
                 RequestIdentity.TryGetAuthenticatedUser(ctx, out var webUser);
-                string canonicalBody = string.Empty;
-                using (var reader = new StreamReader(ctx.Request.Body, leaveOpen: true))
-                {
-                    string rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
-                    if (!string.IsNullOrWhiteSpace(rawBody))
-                    {
-                        try
-                        {
-                            using var parsedBody = JsonDocument.Parse(rawBody);
-                            if (parsedBody.RootElement.ValueKind == JsonValueKind.Object)
-                            {
-                                // Порожній об'єкт {} еквівалентний порожньому тілу запиту для idempotency hash
-                                canonicalBody = parsedBody.RootElement.EnumerateObject().Any()
-                                    ? parsedBody.RootElement.GetRawText()
-                                    : string.Empty;
-                            }
-                            else
-                            {
-                                return ProblemDetailsMapper.CreateProblemResult(
-                                    ctx, opts,
-                                    StatusCodes.Status400BadRequest,
-                                    "Некоректне тіло запиту",
-                                    "Тіло запиту має бути JSON-об'єктом або порожнім.",
-                                    "invalid_request_body");
-                            }
-                        }
-                        catch (JsonException)
-                        {
-                            return ProblemDetailsMapper.CreateProblemResult(
-                                ctx, opts,
-                                StatusCodes.Status400BadRequest,
-                                "Некоректний JSON",
-                                "Не вдалося розібрати JSON у тілі запиту.",
-                                "invalid_json");
-                        }
-                    }
-                }
 
                 Guid? testOverrideOpId = null;
                 if (opts.AllowTestOverrides &&

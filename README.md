@@ -42,7 +42,7 @@ flowchart LR
     Worker -->|"POST /registrations + Idempotency-Key"| ExtSim["external-sim :8000 (host :8090)<br>(FastAPI /registrations)"]
     Worker -->|"decanate_roster + notifications"| Postgres
     AppA -->|"DPC_EXECUTION_BACKEND=ray"| RayHead["ray-head 127.0.0.1:8266"]
-    RayHead --> RayWorker["ray-worker (4 CPU)"]
+    RayHead --> RayWorker["ray-worker & ray-worker-2<br>(по 2 CPU)"]
     WebNodes -->|"POST /refresh, GET /reference"| SparkRunner["spark-runner :8000 (host :8095)<br>(PySpark 3.5.5 + PyArrow)"]
     SparkRunner --> SparkMaster["spark-master (:7077 / :8080)"]
     SparkMaster --> SparkW["spark-worker-1 & spark-worker-2<br>(по 2 CPU / 1536 MiB)"]
@@ -50,7 +50,7 @@ flowchart LR
 ```
 
 - **Шлях синхронного й подійного запиту (Web)**: клієнт (`:3000`) звертається лише до `nginx` (`:8080`, `least_conn` між `app-a` і `app-b`). `POST /v1/enrollments` фіксує `enrollment(held)` і доменну подію `enrollment.created` (та `group.full` при `available = 0`) у `outbox_events`. `POST /v1/enrollments/{id}/registrations` створює `operations(pending)` та подію `registration.requested`, повертаючи `202 Accepted` із `Location: /v1/operations/{op}` і `Retry-After`. Процес `publisher` вичитує `outbox_events` (`FOR UPDATE SKIP LOCKED`) і після підтвердження брокера Kafka ставить `published_at`. Процес `worker` викликає `external-sim` поза транзакцією БД з ключем `operation_id`, після чого в одній транзакції фіксує `processed_messages(handler_id, event_id)`, `decanate_roster`, `enrollment(confirmed)`, стан `operations`, подію `registration.done` та запис у `notifications`, і лише тоді комітить offset у Kafka.
-- **Шлях задач і звітів (РПО)**: `POST /v1/enrollment-requests` (`:8000` -> `app-a`) ставить заявку в обмежену чергу пам'яті (`QUEUE_CAPACITY`, `IN_FLIGHT_LIMIT`), звідки задача передається у кластер Ray (`ray-head` -> `ray-worker`); воркер Ray виконує повільну перевірку (200–700 мс) і викликає приймач `/v1/internal/ray-effect-receiver`, який атомарно фіксує ефект у `dpc_applied_effects` + `decanate_roster`. Пакетний звіт `/v1/reports/main*` оркеструється через `spark-runner` на кластері Spark 3.5.5 із публікацією стану в PostgreSQL.
+- **Шлях задач і звітів (РПО)**: `POST /v1/enrollment-requests` (`:8000` -> `app-a`) ставить заявку в обмежену чергу пам'яті (`QUEUE_CAPACITY`, `IN_FLIGHT_LIMIT`), звідки задача передається у кластер Ray (`ray-head` -> `ray-worker`, `ray-worker-2`); воркер Ray виконує повільну перевірку (200–700 мс) і викликає приймач `/v1/internal/ray-effect-receiver` (з підтримкою `RECEIVER_DELAY_MS` поза транзакцією), який атомарно фіксує ефект у `dpc_applied_effects` + `decanate_roster`. Пакетний звіт `/v1/reports/main*` оркеструється через `spark-runner` на кластері Spark 3.5.5 із публікацією стану в PostgreSQL.
 
 ### 3.2 Основні маршрути API ([openapi.yaml](openapi.yaml))
 
@@ -75,14 +75,14 @@ flowchart LR
 | `src/EnrollmentService/Queues/` та `Metrics/` | Обмежені черги (`MonitorRequestQueue`, `ChannelRequestQueue`) і збір перцентилів/закону Літтла (`MetricsCollector`) |
 | `src/EnrollmentService/Services/` | Бізнес-сервіси, `OutboxPublisherService`, `KafkaRegistrationWorkerService`, `SparkReportService`, `Compute/*`, `Processing/*` (Ray) |
 | `src/EnrollmentService/Repositories/` | Прямі SQL-запити `Npgsql` без ORM (`Auth`, `Enrollment`, `Group`, `Operation`, `Outbox`, `EnrollmentRequest`, `Decanate`, `SparkReport`) |
-| `migrations/` та `configs/` | Версіоновані SQL-міграції `001`–`014` із контролем SHA-256; конфіги `configs/kafka/topics.sh`, `configs/spark/spark-defaults.conf` |
-| `external-sim/`, `ray_worker/`, `spark/`, `tools/` | Симулятор деканату FastAPI, диспетчер і воркер Ray, `spark-runner` + `jobs/report.py` + `reference_calc.py`, генератор Parquet і `spark_stages.py` |
+| `migrations/` та `configs/` | Версіоновані SQL-міграції `001`–`015` із контролем SHA-256 (включно з виділеною групою `DISC-STAFF-CLOSE` для `staff-action`); конфіги `configs/kafka/topics.sh`, `configs/spark/spark-defaults.conf` |
+| `external-sim/`, `ray_worker/`, `spark/`, `tools/` | Симулятор деканату FastAPI, диспетчер і воркери Ray (`ray-worker`, `ray-worker-2`), `spark-runner` + `jobs/report.py` + `reference_calc.py`, генератор Parquet і `spark_stages.py` |
 | `client/` | Окремий браузерний клієнт ES6+ поза Docker Compose (`index.html`, `api.js`, `serve.mjs`, `start_client.ps1|.sh`) |
-| `tests/`, `scripts/`, `docs/` | 217 тестів xUnit (`EnrollmentService.Tests`), скрипти верифікації й замірів, технічний додаток [docs/architecture-and-experiments.md](docs/architecture-and-experiments.md) |
+| `tests/`, `scripts/`, `docs/` | 234 тести xUnit (`EnrollmentService.Tests`), скрипти верифікації й замірів, технічний додаток [docs/architecture-and-experiments.md](docs/architecture-and-experiments.md) |
 
 ### 4.2 Перевикористання та адаптація стартових каркасів (§1.4)
 
-- **`checks.yaml`**: зведено з `joint/checks-template.yaml` та `checks.example.yaml` обох курсів в єдину конфігурацію (`web`, `dpc`, наскрізний `scenario` на групі `DISC-AI-02`).
+- **`checks.yaml`**: зведено з `joint/checks-template.yaml` та `checks.example.yaml` обох курсів в єдину конфігурацію (`web` із заявленими `О1.5, О1.6, Д1.1–Д1.5, О2.3–О2.4, О3.3–О3.4, О4.4–О4.5` і `roles.staff-action: POST /v1/groups/DISC-STAFF-CLOSE/close`; `dpc` із `О1.5, Д1.1–Д1.4, О2.2, О3.2, О4.1, О4.4–О4.5`; наскрізний `scenario` на групі `DISC-AI-02`).
 - **Каркас Web ЛР4 (`a-kovt/web-interactions-course`)**: перевикористано та адаптовано під С10 `external-sim/app.py` (`POST /registrations`, затримка 1–5 с, `10%` відмов «Академічна заборгованість», `5%` `503`) і `configs/kafka/topics.sh` (`domain-events`, 3 партиції).
 - **Каркас РПО ЛР4 (`a-kovt/distributed-parallel-computing-course`)**: адаптовано `spark/runner.py` (доповнено маршрутом `/reference`), `configs/spark/spark-defaults.conf` та `tools/spark_stages.py` (викликається автоматично під час звіту і у `verify_all.ps1`).
 
@@ -98,10 +98,10 @@ flowchart LR
 
 ### 5.2 Команди збирання, міграцій, генераторів і клієнта
 
-Міграції `001`–`014` та початкові дані застосовуються автоматично при старті `app-a`/`app-b` (`DatabaseInitializer`). Шаблон змінних середовища — у [.env.example](.env.example).
+Міграції `001`–`015` та початкові дані застосовуються автоматично при старті `app-a`/`app-b` (`DatabaseInitializer`). Шаблон змінних середовища — у [.env.example](.env.example).
 
 ```powershell
-# 1. Збирання образів і запуск усього стека (15 сервісів)
+# 1. Збирання образів і запуск усього стека (15 постійних сервісів + одноразовий broker-init)
 docker compose up -d --build
 
 # 2. Генерація контрольного (20 рядків) та основного (2 000 000 рядків, hot-share=0.4) наборів Parquet
@@ -120,12 +120,14 @@ pwsh client/start_client.ps1
 | `KAFKA_BOOTSTRAP_SERVERS` / `KAFKA_DOMAIN_EVENTS_TOPIC` | `broker:9092` / `domain-events` | Адреса брокера Kafka та топік доменних подій (3 партиції) |
 | `EXTERNAL_SIM_URL` / `OPERATION_RETRY_AFTER_SECONDS` | `http://external-sim:8000` / `2` | Симулятор зовнішньої системи деканату та заголовок `Retry-After` |
 | `SIM_REJECT_SHARE` / `SIM_ERROR_SHARE` | `0.10` / `0.05` | Частка предметних відмов і тимчасових `503` симулятора (`SIM_REJECT_SHARE=0` — без імітованих відмов) |
-| `DPC_EXECUTION_BACKEND` / `IN_FLIGHT_LIMIT` | `ray` / `3` | Бекенд задач РПО (`ray` або `local`) та ліміт одночасно активних задач у Ray |
+| `DPC_EXECUTION_BACKEND` (`EXECUTION`) / `IN_FLIGHT_LIMIT` | `ray` / `3` | Бекенд задач РПО (`ray` або `local`) та ліміт одночасно активних задач у Ray |
+| `RECEIVER_DELAY_MS` | `0` | Додаткова затримка (мс) у приймачі ефектів Ray поза транзакцією БД для дослідів `IN_FLIGHT_LIMIT` (О3.2) |
 | `QUEUE_CAPACITY` / `WORKERS` | `100` / `3` | Місткість обмеженої черги РПО та кількість воркерів |
 | `EXECUTION_MODEL` / `QUEUE_ENGINE` | `async_tasks` / `custom_monitor` | Модель виконання (`async_tasks` \| `dedicated_threads`) і черга (`custom_monitor` \| `system_channel`) |
 | `SPARK_RUNNER_URL` / `SPARK_DEFAULT_PARTITIONS` | `http://spark-runner:8000` / `16` | Сервіс запуску задач Spark 3.5.5 та базова кількість shuffle-партицій |
-| `AUTH_TOKEN_TTL_MINUTES` / `CORS_ALLOWED_ORIGINS` | `120` / `http://localhost:3000,http://127.0.0.1:3000` | Строк дії Web-сесій `wbt_...` і явний білий список Origin (без `*`) |
-| `ALLOW_TEST_OVERRIDES` / `FAULTS` / `UNSAFE_MODE` | `false` / `off` / `false` | Дозвіл `/v1/admin/reset`, ін'єкція збоїв у `/faults/*` та демонстраційний режим гонитви ЛР1 |
+| `API_AUTH_TOKEN` (`API_TOKEN`) | `secret-c10-token-2026` | Службовий Bearer-токен контуру РПО (`GET /metrics` є публічним службовим маршрутом) |
+| `AUTH_TOKEN_TTL_MINUTES` / `CORS_ALLOWED_ORIGINS` (`CLIENT_ORIGIN`) | `120` / `localhost:3000,8081,8083` | Строк дії Web-сесій `wbt_...` і явний білий список Origin (без `*`) |
+| `ALLOW_TEST_OVERRIDES` / `FAULTS` / `RESOURCE_MODE` (`UNSAFE_MODE`) | `false` / `on` / `locked` (`false`) | Дозвіл `/v1/admin/reset`, ін'єкція збоїв у `/faults/*` та режим блокування спільного ресурсу ЛР1 (`unprotected` лише за `ALLOW_TEST_OVERRIDES=true`) |
 
 Демо-облікові записи Web: `student-1`..`student-3`, `student-web-o21-001`..`500` (`role=user`, пароль `StudentPass2026!`); `staff-1`, `deanery` (`role=staff`, пароль `StaffPass2026!`). Службовий токен РПО: `secret-c10-token-2026`.
 
@@ -193,18 +195,18 @@ pwsh client/start_client.ps1
 
 ## 8. Межі гарантій і керовані відмови
 
-Для увімкнення ін'єкції відмов сервіси запускаються з `FAULTS=on` (прапорці у `faults/*` атомарно переміщуються і видаляються при першому спрацюванні з логом `"event":"fault.hit"`; відновлення штатного стану після дослідів: `docker compose up -d --force-recreate` з `FAULTS=off`, `ALLOW_TEST_OVERRIDES=false`):
+У навчальному стенді ін'єкція відмов увімкнена за замовчуванням (`FAULTS=on`; за потреби вимикається через `FAULTS=off`). Прапорці у спільному каталозі `/faults/*` атомарно переміщуються й видаляються при першому спрацюванні з однорядковим JSON-логом `"event":"fault.hit"` (із полями `place` та `fault`), а контейнери `app-a`, `app-b`, `publisher`, `worker`, `ray-worker`, `ray-worker-2` мають політику `restart: unless-stopped`:
 
 1. **`after_commit_before_response` (Web О2.3)**:
-   - *Місце, команда та журнал*: `FaultInjector.MaybeTriggerAfterCommitBeforeResponse` (у `app-a`/`app-b` після `COMMIT`, до HTTP-відповіді); увімкнення `Set-Content faults/after_commit_before_response "1"`; у логах `docker compose logs app-a app-b` — `"event":"fault.hit", "fault":"after_commit_before_response"` і завершення процесу `exit 137`.
+   - *Місце, команда та журнал*: `FaultInjector.MaybeTriggerAfterCommitBeforeResponse` (у `app-a`/`app-b` після `COMMIT`, до HTTP-відповіді); увімкнення `docker compose exec -T app-a touch /faults/after_commit_before_response`; у логах `docker compose logs app-a app-b` — `"event":"fault.hit", "place":"after_commit_before_response", "fault":"after_commit_before_response"` і завершення процесу `exit 137` (`nginx` не повторює `POST` автоматично).
    - *Що показав дослід*: аварійне падіння `app-a` компенсується повторним запитом клієнта з тим самим `Idempotency-Key` через `app-b`, який повертає збережений `201 Created` без створення другого запису.
    - *Яких відмов НЕ охоплює*: втрату постійного диска PostgreSQL; повторний запит клієнта з новим `Idempotency-Key` або після спливу `IDEMPOTENCY_KEY_TTL_MINUTES` (24 год); повну недоступність обох примірників API довше за бюджет очікування клієнта (`8 с`, у такому разі клієнт чесно повідомляє «Результат невідомий»).
 2. **`publisher_before_send`, `after_external_before_commit` та `503` (Web О4.4)**:
    - *Місце, команда та журнал*: `OutboxPublisherService` (перед відправкою в Kafka) і `KafkaRegistrationWorkerService` (після відповіді `external-sim`, до `COMMIT`); увімкнення `Set-Content faults/publisher_before_send "1"`, `Set-Content faults/after_external_before_commit "1"` та `Invoke-RestMethod -Method Post "http://127.0.0.1:8090/admin/unavailable?seconds=3"`; у логах `publisher`/`worker` — `"event":"fault.hit"` (`exit 137`) та `"event":"external_sim_temporary_unavailable"`.
    - *Що показав дослід*: Transactional Outbox гарантує доставку `at-least-once` у Kafka після рестарту `publisher`, а комбінація ідемпотентного ключа `operation_id` у виклику `external-sim` і таблиці `processed_messages(handler_id, event_id)` у транзакції БД забезпечує відсутність подвійного запису у відомість та стійкість до тимчасових `503`.
    - *Яких відмов НЕ охоплює*: зовнішній сервіс, який ігнорує `Idempotency-Key` і не є ідемпотентним; нескінченно «отруєні» (невалідні за схемою) повідомлення у брокері без окремої черги DLQ (`Д4.4` поза обсягом); повну втрату томів Kafka до читання консюмером за одночасного очищення `outbox_events`.
-3. **`after_effect_before_ack` у кластері Ray (РПО О3.4)**:
-   - *Місце, команда та журнал*: `ray_worker/app.py` (після відповіді приймача `/v1/internal/ray-effect-receiver`, до ack задачі); увімкнення `Set-Content faults/after_effect_before_ack "1"`; у логах `ray-head`/`ray-worker` — `"event":"fault.hit", "fault":"after_effect_before_ack"` та `exit 137` процесу воркера.
+3. **`after_effect_before_ack` та втрата виконавця у кластері Ray (РПО О3.1, О3.4)**:
+   - *Місце, команда та журнал*: `ray_worker/app.py` (після відповіді приймача `/v1/internal/ray-effect-receiver`, до ack задачі); увімкнення `docker compose exec -T ray-worker touch /faults/after_effect_before_ack`; у логах `ray-head`/`ray-worker`/`ray-worker-2` — `"event":"fault.hit", "place":"after_effect_before_ack", "fault":"after_effect_before_ack"` та `exit 137` процесу воркера. Зупинка одного виконавця (`docker compose stop ray-worker`) компенсується другим незалежним вузлом `ray-worker-2`.
    - *Що показав дослід*: Ray перезапускає задачу, а таблиця `dpc_applied_effects` за ключем `request_id` запобігає повторній зміні місць і дублюванню рядка в `decanate_roster`.
    - *Яких відмов НЕ охоплює*: одночасну відмову головного координатора `ray-head` (SPOF кластера Ray без HA-GCS); вичерпання ліміту `RAY_TASK_MAX_RETRIES` при тривалому падінні всіх `ray-worker`.
 4. **Примусова зупинка `spark-worker-1` та `salting` (РПО О4.4–О4.5)**:
@@ -216,6 +218,6 @@ pwsh client/start_client.ps1
 
 ## 9. Внесок учасників, бібліотеки та декларація про ШІ
 
-- **Авторський внесок**: проєкт виконано індивідуально студентом **Зінківським Т. Є.** (група ІТІНФ-23-2) — схема БД та міграції `001`–`014`, контракт OpenAPI 3.1, серверне ядро `.NET 8` (Web + РПО + Outbox `publisher` + Kafka `worker` + процеси обчислень), інтеграція Ray і Spark, автономний клієнт JS ES6+, 217 автотестів xUnit і скрипти верифікації.
+- **Авторський внесок**: проєкт виконано індивідуально студентом **Зінківським Т. Є.** (група ІТІНФ-23-2) — схема БД та міграції `001`–`015`, контракт OpenAPI 3.1, серверне ядро `.NET 8` (Web + РПО + Outbox `publisher` + Kafka `worker` + процеси обчислень), інтеграція Ray і Spark, автономний клієнт JS ES6+, 234 автотести xUnit і скрипти верифікації.
 - **Основні бібліотеки**: `.NET 8 / ASP.NET Core Minimal API`, `Npgsql 8.0.3` (без ORM), `Confluent.Kafka 2.6.1` + `Apache Kafka 3.9.0`, `PostgreSQL 16`, `Nginx 1.27`, `Ray 2.38.0` + `FastAPI` + `httpx`, `PySpark 3.5.5` + `PyArrow 19.0.1`, `xUnit 2.8.1`, `@stoplight/spectral-cli 6.11.1`.
 - **Декларація про використання ШІ**: мовні моделі використовувалися як допоміжний засіб під час структурування коду, тестів та документації; усі SQL-транзакції, механізми конкурентності й результати експериментів перевірено автором та підтверджено автотестами.

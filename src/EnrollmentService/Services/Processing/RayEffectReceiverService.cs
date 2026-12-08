@@ -79,6 +79,12 @@ public sealed class RayEffectReceiverService
         bool isUnsafe = req.IsUnsafe && _options.AllowTestOverrides;
         Guid? targetEnrollmentId = req.RequestedEnrollmentId ?? req.EnrollmentId;
 
+        // РПО ЛР3 (О3.2 / Д3.4): Затримка повільного приймача розташована поза транзакцією БД та критичною секцією.
+        if (_options.ReceiverDelayMs > 0)
+        {
+            await Task.Delay(_options.ReceiverDelayMs, cancellationToken);
+        }
+
         await using var conn = await _connectionFactory.OpenConnectionAsync(cancellationToken);
         await using var tx = await conn.BeginTransactionAsync(cancellationToken);
         bool committed = false;

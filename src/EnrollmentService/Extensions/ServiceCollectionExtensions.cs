@@ -49,6 +49,10 @@ public static class ServiceCollectionExtensions
     public static IServiceCollection AddApplicationServices(this IServiceCollection services)
     {
         services.AddHttpClient();
+        services.AddHttpClient("RayDispatcher", client =>
+        {
+            client.Timeout = TimeSpan.FromSeconds(120);
+        });
         services.AddSingleton<EnrollmentService.Services.EnrollmentService>();
         services.AddSingleton<IWebEnrollmentConfirmationService>(sp => sp.GetRequiredService<EnrollmentService.Services.EnrollmentService>());
         services.AddSingleton<IWebEnrollmentNotifier, WebEnrollmentNotifier>();

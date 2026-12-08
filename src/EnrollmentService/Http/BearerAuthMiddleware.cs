@@ -26,9 +26,10 @@ public sealed class BearerAuthMiddleware
 
         PathString path = context.Request.Path;
 
-        // Публічні маршрути, які не потребують автентифікації (але login і health завжди відкриті)
+        // Публічні службові маршрути, які не потребують автентифікації (/, /health, /metrics, /v1/auth/login)
         if (path.Equals("/", StringComparison.Ordinal) ||
             path.Equals("/health", StringComparison.Ordinal) ||
+            path.Equals("/metrics", StringComparison.OrdinalIgnoreCase) ||
             path.StartsWithSegments("/v1/auth/login", StringComparison.OrdinalIgnoreCase))
         {
             await _next(context);
@@ -60,8 +61,7 @@ public sealed class BearerAuthMiddleware
             || path.StartsWithSegments("/v1/groups", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/students", StringComparison.OrdinalIgnoreCase);
 
-        bool isDpcServiceOnlyRoute = path.StartsWithSegments("/metrics", StringComparison.OrdinalIgnoreCase)
-            || path.StartsWithSegments("/v1/admin", StringComparison.OrdinalIgnoreCase)
+        bool isDpcServiceOnlyRoute = path.StartsWithSegments("/v1/admin", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/compute", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/reports", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/internal", StringComparison.OrdinalIgnoreCase)
