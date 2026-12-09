@@ -1,0 +1,18 @@
+{
+  "event_id": "11111111-2222-3333-4444-555555555501",
+  "event_type": "registration.requested",
+  "entity_type": "enrollment",
+  "entity_id": "22222222-3333-4444-5555-666666666601",
+  "entity_version": 1,
+  "occurred_at": "2026-12-08T18:56:13.5248337Z",
+  "data": {
+    "operation_id": "33333333-4444-5555-6666-777777777701",
+    "request_id": "33333333-4444-5555-6666-777777777701",
+    "enrollment_id": "22222222-3333-4444-5555-666666666601",
+    "user_id": "student-2",
+    "student_id": "student-2",
+    "group_id": "DISC-DB-01",
+    "discipline_id": "DISC-DB",
+    "ects": 4.0
+  }
+}

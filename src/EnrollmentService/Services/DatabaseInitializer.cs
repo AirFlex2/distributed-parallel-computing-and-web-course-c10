@@ -98,10 +98,16 @@ public sealed class DatabaseInitializer
                         }
                     }
 
+                    string? migrateTo = Environment.GetEnvironmentVariable("MIGRATE_TO")?.Trim();
+
                     foreach (string filePath in migrationFiles)
                     {
                         string fileName = Path.GetFileName(filePath);
                         string version = fileName.Split('_', 2)[0];
+                        if (!string.IsNullOrEmpty(migrateTo) && string.Compare(version, migrateTo, StringComparison.Ordinal) > 0)
+                        {
+                            break;
+                        }
                         string sql = await File.ReadAllTextAsync(filePath, Encoding.UTF8, cancellationToken);
                         string checksum = ComputeSha256Hex(sql);
 

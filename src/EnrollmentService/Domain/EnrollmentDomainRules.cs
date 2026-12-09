@@ -17,12 +17,16 @@ public static partial class EnrollmentDomainRules
     public static string ComputeWebEnrollmentFingerprint(
         string? studentId,
         string? groupId,
-        string? operation = CreateEnrollmentOperation)
+        string? operation = CreateEnrollmentOperation,
+        string? secondChoiceGroupId = null)
     {
         string normStudent = (studentId ?? string.Empty).Trim();
         string normGroup = (groupId ?? string.Empty).Trim();
         string normOp = (operation ?? CreateEnrollmentOperation).Trim();
-        string canonical = $"c10-idem-v2|op={normOp}|student_id={normStudent}|group_id={normGroup}";
+        string normSecond = (secondChoiceGroupId ?? string.Empty).Trim();
+        string canonical = string.IsNullOrEmpty(normSecond)
+            ? $"c10-idem-v2|op={normOp}|student_id={normStudent}|group_id={normGroup}"
+            : $"c10-idem-v3|op={normOp}|student_id={normStudent}|group_id={normGroup}|second={normSecond}";
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(canonical));
         return $"sha256:{Convert.ToHexString(hash).ToLowerInvariant()}";
     }
@@ -34,7 +38,8 @@ public static partial class EnrollmentDomainRules
         string? storedOperation,
         string currentStudentId,
         string currentGroupId,
-        string currentOperation = CreateEnrollmentOperation)
+        string currentOperation = CreateEnrollmentOperation,
+        string? currentSecondChoiceGroupId = null)
     {
         if (!string.Equals(storedStudentId?.Trim(), currentStudentId?.Trim(), StringComparison.Ordinal))
         {
@@ -49,10 +54,19 @@ public static partial class EnrollmentDomainRules
             return false;
         }
 
-        string expectedFingerprint = ComputeWebEnrollmentFingerprint(currentStudentId, currentGroupId, currentOperation);
+        string expectedFingerprint = ComputeWebEnrollmentFingerprint(
+            currentStudentId,
+            currentGroupId,
+            currentOperation,
+            currentSecondChoiceGroupId);
         if (string.Equals(storedHash, expectedFingerprint, StringComparison.Ordinal))
         {
             return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(currentSecondChoiceGroupId))
+        {
+            return false;
         }
 
         // Зворотна сумісність із записами ЛР1 форматів "{studentId}:{groupId}"

@@ -1,20 +1,17 @@
 openapi: 3.1.0
 info:
-  title: "C10: Запис на вибіркові дисципліни — Спільний контракт API (Web + РПО, ЛР1–ЛР4)"
-  version: "1.4.0"
+  title: "C10: Запис на вибіркові дисципліни — Спільний контракт API (Web + РПО, ЛР1–ЛР6)"
+  version: "2.0.0"
   description: |
     Єдиний контракт API у форматі OpenAPI 3.1 для спільної теми **С10 «Запис на вибіркові дисципліни»**:
-    - **Курс «Обмін даними у Web-застосунках» (ЛР1–ЛР4)**:
-      - **ЛР1–ЛР3**: атомарні операції резервування, курсорне пагінування, `Idempotency-Key`, контрольовані відмови `/faults`, ретраї клієнта, непрозорі Bearer-токени, RBAC та явний CORS.
-      - **ЛР4 (О4.1–О4.5)**:
-        - Асинхронна операція реєстрації (`POST /v1/enrollments/{id}/registrations` -> `202` + `Location: /v1/operations/{op}` + `Retry-After`) та перевірка стану власником (`GET /v1/operations/{op}`);
-        - Transactional Outbox (`outbox_events`) + окремий `publisher` у Kafka (KRaft, топік `domain-events`, ключі сутностей, події `enrollment.created`, `group.full`, `registration.requested`, `registration.done`);
-        - Окремий `worker` з ручним підтвердженням offset, дедуплікацією `(handler_id, event_id)`, ідемпотентним викликом симулятора деканату (`external-sim`) з ключем `operation_id`, сповіщеннями у PostgreSQL (`notifications`) та керованими відмовами `publisher_before_send` і `after_external_before_commit`.
-    - **Курс «Розподілені та паралельні обчислення» (ЛР1–ЛР4)**:
-      - **ЛР1–ЛР3**: обмежена черга, інваріант `taken <= seats`, метрики Літтла, `SIGTERM`, паралельне чисельне інтегрування `POST /v1/compute`, Ray (`ray-head`, `ray-worker`), `IN_FLIGHT_LIMIT`, `dpc_applied_effects` та `after_effect_before_ack`.
-      - **ЛР4 (О4.1–О4.5)**:
-        - Генератор відтворюваних Parquet-даних із гарячим ключем (`40%`), розподілений Spark-кластер (`spark-master`, `spark-worker-1`, `spark-worker-2`), API звіту заповненості дисциплін та факультетів (`POST /v1/reports/main/refresh`, `GET /v1/reports/main`) та незалежний еталон без Spark (`GET /v1/reports/main/reference`);
-        - Порівняння режимів `baseline` та `salting` (`explain("formatted")`, метрики стадій) і відновлення при втраті активного виконавця Spark.
+    - **Курс «Обмін даними у Web-застосунках» (ЛР1–ЛР6)**:
+      - **ЛР1–ЛР4**: атомарні операції резервування, курсорне пагінування, `Idempotency-Key`, контрольовані відмови `/faults`, ретраї клієнта, непрозорі Bearer-токени, RBAC та явний CORS, Transactional Outbox (`publisher`, `worker`, `domain-events`, `external-sim`).
+      - **ЛР5 (О5.1–О5.4)**: одноразові WebSocket-квитки (`POST /v1/ws-tickets`, TTL 30 с), безпечний канал `GET /v1/ws` через шлюзи `gateway-a`/`gateway-b` (`notifications`, окремі consumer groups, `1008` при logout), безпропускна монотонна стрічка (`GET /v1/me/notifications`, `GET /v1/me/notifications/head`) та підписки (`POST|DELETE /v1/groups/{id}/watch`, `POST /v1/groups/{id}/open`).
+      - **ЛР6 (О6.1–О6.4)**: розширення «другий вибір» під прапорцем `SECOND_CHOICE_ENABLED` (`/v1/features`, `/v1/second-choices*`, expand-migrate-rollback), зворотна сумісність (`docs/client-v1.json`, `v1-registration-requested`), готовність `GET /ready` та zero-downtime поступове оновлення під навантаженням.
+    - **Курс «Розподілені та паралельні обчислення» (ЛР1–ЛР6)**:
+      - **ЛР1–ЛР4**: обмежена черга, інваріант `taken <= seats`, метрики Літтла, `SIGTERM`, `POST /v1/compute`, Ray, `IN_FLIGHT_LIMIT`, Parquet + Spark batch звіти (`POST /v1/reports/main/refresh`, `GET /v1/reports/main`, `/reference`).
+      - **ЛР5 (О5.1–О5.5)**: Spark Structured Streaming по Kafka-топіку `enrollments`, ковзне вікно `60 с / 10 с`, `event_time` watermark, `dropDuplicatesWithinWatermark`, `checkpoint` + ідемпотентний запис у PostgreSQL, `GET /v1/panel` та незалежний `GET /v1/panel/batch`.
+      - **ЛР6 (О6.1–О6.3)**: `etcd` вибори лідера (`coordinator-a`/`coordinator-b`, `TTL <= 5s`), монотонне покоління `create_revision` (`GET /v1/coordinator`), захист ресурсу поколінням в одній транзакції PostgreSQL, аудит `GET /v1/history` та перевірка інваріантів `GET /v1/history/check`.
 
 servers:
   - url: http://localhost:8080
@@ -290,6 +287,9 @@ components:
           type: string
           minLength: 1
           description: Рядковий ідентифікатор групи вибіркової дисципліни (посилання на discipline_group.id). Поле student_id у тілі заборонено (422).
+        second_choice_group_id:
+          type: string
+          description: Необов'язковий ідентифікатор групи другого вибору С10 (Web ЛР6 О6.1; обробляється за SECOND_CHOICE_ENABLED=true, старі клієнти можуть не передавати).
 
     WebEnrollmentResponse:
       type: object
@@ -985,6 +985,279 @@ components:
           type: string
         result:
           $ref: "#/components/schemas/ComputeResultDetails"
+
+    ReadyResponse:
+      type: object
+      required: [status, instance]
+      properties:
+        status:
+          type: string
+          enum: [ready, draining, database_unavailable]
+        instance:
+          type: string
+
+    WsTicketResponse:
+      type: object
+      required: [ticket, expires_at]
+      properties:
+        ticket:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+
+    NotificationItem:
+      type: object
+      required: [position, kind, title, message, payload, created_at]
+      properties:
+        position:
+          type: integer
+          format: int64
+          minimum: 1
+        kind:
+          type: string
+        title:
+          type: string
+        message:
+          type: string
+        payload:
+          type: object
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+
+    NotificationFeedResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/NotificationItem"
+
+    NotificationHeadResponse:
+      type: object
+      required: [position]
+      properties:
+        position:
+          type: integer
+          format: int64
+          minimum: 0
+
+    FeatureFlagsResponse:
+      type: object
+      required: [second_choice_enabled, instance_id]
+      properties:
+        second_choice_enabled:
+          type: boolean
+        instance_id:
+          type: string
+
+    CreateSecondChoiceRequest:
+      type: object
+      additionalProperties: false
+      required: [primary_group_id, second_choice_group_id]
+      properties:
+        primary_group_id:
+          type: string
+          minLength: 1
+        second_choice_group_id:
+          type: string
+          minLength: 1
+        primary_enrollment_id:
+          type: string
+
+    SecondChoiceIntentResponse:
+      type: object
+      required: [id, request_id, student_id, primary_group_id, primary_discipline_id, second_choice_group_id, second_discipline_id, status, created_at, updated_at, instance_id]
+      properties:
+        id:
+          type: string
+        request_id:
+          type: string
+        student_id:
+          type: string
+        primary_group_id:
+          type: string
+        primary_discipline_id:
+          type: string
+        primary_enrollment_id:
+          type:
+            - string
+            - "null"
+        primary_failure_code:
+          type:
+            - string
+            - "null"
+        second_choice_group_id:
+          type: string
+        second_discipline_id:
+          type: string
+        status:
+          type: string
+          enum: [standby_primary_held, pending, assigned, skipped_primary_obtained, rejected, cancelled]
+        assigned_enrollment_id:
+          type:
+            - string
+            - "null"
+        assigned_by_owner:
+          type:
+            - string
+            - "null"
+        assigned_generation:
+          type:
+            - integer
+            - "null"
+          format: int64
+        rejection_reason:
+          type:
+            - string
+            - "null"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        instance_id:
+          type: string
+
+    SecondChoiceListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SecondChoiceIntentResponse"
+
+    StreamWindowItem:
+      type: object
+      required: [discipline_id, window_start, window_end, count]
+      properties:
+        discipline_id:
+          type: string
+        window_start:
+          type: string
+          format: date-time
+        window_end:
+          type: string
+          format: date-time
+        count:
+          type: integer
+          format: int64
+          minimum: 0
+
+    StreamPanelResponse:
+      type: object
+      required: [windows]
+      properties:
+        windows:
+          type: array
+          items:
+            $ref: "#/components/schemas/StreamWindowItem"
+
+    CoordinatorStatusResponse:
+      type: object
+      properties:
+        owner:
+          type:
+            - string
+            - "null"
+        generation:
+          type:
+            - integer
+            - "null"
+          format: int64
+
+    CoordinatorHistoryItem:
+      type: object
+      required: [seq, event_kind, role, owner, generation, fencing_enabled, accepted, is_isolated_test, created_at]
+      properties:
+        seq:
+          type: integer
+          format: int64
+        event_kind:
+          type: string
+        role:
+          type: string
+        owner:
+          type: string
+        generation:
+          type: integer
+          format: int64
+        current_registered_generation:
+          type:
+            - integer
+            - "null"
+          format: int64
+        fencing_enabled:
+          type: boolean
+        intent_id:
+          type:
+            - string
+            - "null"
+        request_id:
+          type:
+            - string
+            - "null"
+        student_id:
+          type:
+            - string
+            - "null"
+        target_group_id:
+          type:
+            - string
+            - "null"
+        assigned_enrollment_id:
+          type:
+            - string
+            - "null"
+        accepted:
+          type: boolean
+        reason:
+          type:
+            - string
+            - "null"
+        is_isolated_test:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+
+    CoordinatorHistoryResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/CoordinatorHistoryItem"
+
+    CoordinatorHistoryCheckResponse:
+      type: object
+      required: [ok, scope, checked_events, registered_generations, accepted_assignments, rejected_operations, highest_generation, violations]
+      properties:
+        ok:
+          type: boolean
+        scope:
+          type: string
+        checked_events:
+          type: integer
+        registered_generations:
+          type: integer
+        accepted_assignments:
+          type: integer
+        rejected_operations:
+          type: integer
+        highest_generation:
+          type: integer
+          format: int64
+        violations:
+          type: array
+          items:
+            type: string
 
 paths:
   /:
@@ -2996,6 +3269,621 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "503":
           description: Не вдалося отримати еталонний розрахунок
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /ready:
+    get:
+      operationId: getReadiness
+      tags: [Shared]
+      summary: Перевірка готовності екземпляра приймати трафік (Web О6.3–О6.4)
+      description: Повертає 200 OK коли PostgreSQL доступна і процес не перебуває у фазі SIGTERM-дренування, або 503 Service Unavailable.
+      responses:
+        "200":
+          description: Екземпляр готовий до обробки запитів
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyResponse"
+        "503":
+          description: Екземпляр завершує роботу або база даних недоступна
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyResponse"
+
+  /v1/ws-tickets:
+    post:
+      operationId: createWsTicket
+      tags: [Web]
+      summary: Видача одноразового 30-секундного квитка для WebSocket (Web ЛР5 О5.1)
+      description: Створює одноразовий криптографічно випадковий квиток, прив'язаний до поточної сесії та користувача, без передавання Bearer-токена в URL WebSocket.
+      security:
+        - webBearerAuth: []
+      responses:
+        "201":
+          description: Квиток успішно створено
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WsTicketResponse"
+        "401":
+          description: Неавторизований запит
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/ws:
+    get:
+      operationId: openNotificationWebSocket
+      tags: [Web]
+      summary: WebSocket-канал сповіщень через пул шлюзів (Web ЛР5 О5.1–О5.4)
+      description: Виконує перевірку дозволеного `Origin` та одноразового квитка `?ticket=` до HTTP 101 Switching Protocols; при виході з сесії закриває з'єднання кодом `1008`, а при перезапуску шлюзу — `1012`.
+      security: []
+      parameters:
+        - name: ticket
+          in: query
+          required: true
+          description: Одноразовий квиток з `POST /v1/ws-tickets`
+          schema:
+            type: string
+      responses:
+        "101":
+          description: Перехід у WebSocket-з'єднання
+        "200":
+          description: Перехід у канал сповіщень WebSocket (RFC 6455 Upgrade)
+        "400":
+          description: Відсутній WebSocket Upgrade
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Недійсний/використаний/прострочений квиток або заборонений Origin
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "503":
+          description: Шлюз завершує роботу (SIGTERM)
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/me/notifications:
+    get:
+      operationId: listMyNotifications
+      tags: [Web]
+      summary: Безпропускна монотонна стрічка сповіщень поточного користувача (Web ЛР5 О5.3)
+      description: Повертає сповіщення користувача після позиції `after` у строго зростаючому порядку `position` для відновлення пропусків після розриву або перепідключення.
+      security:
+        - webBearerAuth: []
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: Повертати події з `position > after`
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: limit
+          in: query
+          required: false
+          description: Максимальна кількість подій на сторінку (1..50)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+      responses:
+        "200":
+          description: Список сповіщень у порядку зростання `position`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationFeedResponse"
+        "400":
+          description: Некоректні параметри `after` або `limit`
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          description: Неавторизований запит
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/me/notifications/head:
+    get:
+      operationId: getMyNotificationsHead
+      tags: [Web]
+      summary: Поточна остання позиція стрічки сповіщень (Web ЛР5 О5.3)
+      description: Повертає найбільшу зафіксовану позицію стрічки сповіщень поточного користувача для початкової синхронізації клієнта.
+      security:
+        - webBearerAuth: []
+      responses:
+        "200":
+          description: Максимальна зафіксована позиція для користувача
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationHeadResponse"
+        "401":
+          description: Неавторизований запит
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/groups/{id}/open:
+    post:
+      operationId: openDisciplineGroup
+      tags: [Web]
+      summary: Відкриття запису на групу персоналом деканату зі сповіщенням підписників (Web ЛР5 О5.2)
+      description: Встановлює closed = false для групи та формує сповіщення group.enrollment_opened через transactional outbox для всіх підписників.
+      security:
+        - webBearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Ідентифікатор групи дисципліни
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Групу відкрито (`closed = false`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebDisciplineGroup"
+        "401":
+          description: Неавторизований запит
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Потрібна роль staff
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Групу не знайдено
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/groups/{id}/watch:
+    post:
+      operationId: watchDisciplineGroup
+      tags: [Web]
+      summary: Підписка на події відкриття та залишку місць у групі (Web ЛР5 О5.2)
+      description: Додає авторизованого користувача до списку підписників навчальної групи на сповіщення про відкриття запису та малий залишок місць.
+      security:
+        - webBearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Ідентифікатор групи дисципліни
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Підписку активовано
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [watching, group_id, user_id]
+                properties:
+                  watching:
+                    type: boolean
+                  group_id:
+                    type: string
+                  user_id:
+                    type: string
+        "401":
+          description: Неавторизований запит
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Групу не знайдено
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+    delete:
+      operationId: unwatchDisciplineGroup
+      tags: [Web]
+      summary: Скасування підписки на сповіщення групи (Web ЛР5 О5.2)
+      description: Видаляє підписку поточного користувача на сповіщення щодо вказаної групи дисципліни.
+      security:
+        - webBearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Ідентифікатор групи дисципліни
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Підписку вимкнено
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [watching, group_id, user_id]
+                properties:
+                  watching:
+                    type: boolean
+                  group_id:
+                    type: string
+                  user_id:
+                    type: string
+        "401":
+          description: Неавторизований запит
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/features:
+    get:
+      operationId: getFeatureFlags
+      tags: [Shared]
+      summary: Поточний стан прапорців функціональності (Web ЛР6 О6.1)
+      description: Повертає активні перемикачі функціональності екземпляра, зокрема SECOND_CHOICE_ENABLED.
+      responses:
+        "200":
+          description: Стан прапорця другого вибору
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeatureFlagsResponse"
+
+  /v1/second-choices:
+    post:
+      operationId: createSecondChoiceIntent
+      tags: [Web]
+      summary: Створення наміру другого вибору С10 без попереднього резервування місця (Web ЛР6 О6.1)
+      description: Зберігає намір другого вибору в межах прапорця SECOND_CHOICE_ENABLED із прив'язкою до студента, первинної групи та Idempotency-Key без завчасного блокування місць у групі другого вибору.
+      security:
+        - webBearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSecondChoiceRequest"
+      responses:
+        "201":
+          description: Намір другого вибору збережено
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SecondChoiceIntentResponse"
+        "400":
+          description: Відсутній Idempotency-Key або некоректний JSON
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          description: Неавторизований запит
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Доступ дозволено лише студентам
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Групу не знайдено
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Другий вибір вимкнено прапорцем SECOND_CHOICE_ENABLED або конфлікт інваріантів
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Некоректна комбінація першого і другого вибору
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+    get:
+      operationId: listSecondChoiceIntents
+      tags: [Web]
+      summary: Перелік намірів другого вибору поточного студента (Web ЛР6 О6.1)
+      description: Повертає всі створені наміри другого вибору поточного студента з їхнім актуальним статусом та результатом координатора.
+      security:
+        - webBearerAuth: []
+      responses:
+        "200":
+          description: Наміри другого вибору
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SecondChoiceListResponse"
+        "401":
+          description: Неавторизований запит
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Потрібен обліковий запис студента
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/second-choices/{id}:
+    get:
+      operationId: getSecondChoiceIntentById
+      tags: [Web]
+      summary: Отримання наміру другого вибору за ідентифікатором (Web ЛР6 О6.1)
+      description: Повертає деталі конкретного наміру другого вибору поточного студента.
+      security:
+        - webBearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Ідентифікатор наміру другого вибору
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Стан наміру другого вибору
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SecondChoiceIntentResponse"
+        "401":
+          description: Неавторизований запит
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Потрібен обліковий запис студента
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Намір не знайдено
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/second-choices/{id}/cancel:
+    post:
+      operationId: cancelSecondChoiceIntent
+      tags: [Web]
+      summary: Скасування наміру другого вибору (Web ЛР6 О6.1)
+      description: Переводить ще не призначений намір другого вибору у термінальний статус cancelled.
+      security:
+        - webBearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Ідентифікатор наміру другого вибору
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Намір скасовано
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SecondChoiceIntentResponse"
+        "401":
+          description: Неавторизований запит
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Потрібен обліковий запис студента
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Намір не знайдено
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Намір уже оброблено або скасовано
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/panel:
+    get:
+      operationId: getStreamPanel
+      tags: [DPC]
+      summary: Фіналізовані 60s/10s вікна потокової обробки Spark Structured Streaming (РПО ЛР5 О5.2–О5.5)
+      description: Читає фіналізовані за водяним знаком event_time ковзні вікна 60s/10s, записані Spark Structured Streaming у таблицю stream_enrollment_windows.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: stream_key
+          in: query
+          required: false
+          description: Ідентифікатор профілю потоку (типово default)
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Список фіналізованих вікон потокової аналітики
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StreamPanelResponse"
+        "401":
+          description: Відсутній або недійсний службовий Bearer-токен РПО
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/panel/batch:
+    get:
+      operationId: getStreamPanelBatch
+      tags: [DPC]
+      summary: Незалежний пакетний розрахунок тих самих 60s/10s вікон за Kafka-топіком enrollments (РПО ЛР5 О5.5)
+      description: Безпосередньо перечитує сирі події топіку enrollments, виконує незалежну дедуплікацію, обчислює watermark та повертає ті самі вікна для звірки з /v1/panel.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: topic
+          in: query
+          required: false
+          description: Ім'я Kafka-топіку (типово enrollments)
+          schema:
+            type: string
+        - name: watermark_seconds
+          in: query
+          required: false
+          description: Горизонт водяного знака в секундах (типово WATERMARK_SECONDS)
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        "200":
+          description: Пакетний розрахунок вікон для звірки з /v1/panel
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StreamPanelResponse"
+        "401":
+          description: Відсутній або недійсний службовий Bearer-токен РПО
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/coordinator:
+    get:
+      operationId: getCoordinatorStatus
+      tags: [DPC]
+      summary: Поточний власник ролі координатора та покоління з etcd (РПО ЛР6 О6.1)
+      description: Запитує в etcd поточний ключ ролі /roles/assigner та повертає власника й монотонне покоління create_revision.
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Активний власник ролі та його покоління create_revision
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CoordinatorStatusResponse"
+        "401":
+          description: Відсутній або недійсний службовий Bearer-токен РПО
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "503":
+          description: Служба координації etcd недоступна
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/history:
+    get:
+      operationId: getCoordinatorHistory
+      tags: [DPC]
+      summary: Транзакційно впорядкована історія реєстрацій поколінь та призначень (РПО ЛР6 О6.2–О6.3)
+      description: Повертає впорядкований за seq журнал усіх реєстрацій поколінь, успішних розподілів і відхилених спроб застарілих поколінь.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: include_isolated_test
+          in: query
+          required: false
+          description: Чи включати події ізольованої пісочниці без fencing
+          schema:
+            type: boolean
+        - name: limit
+          in: query
+          required: false
+          description: Максимальна кількість записів історії
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+      responses:
+        "200":
+          description: Історія операцій ресурсу з фіксацією відхилених спроб застарілих поколінь
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CoordinatorHistoryResponse"
+        "401":
+          description: Відсутній або недійсний службовий Bearer-токен РПО
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /v1/history/check:
+    get:
+      operationId: checkCoordinatorHistoryInvariants
+      tags: [DPC]
+      summary: Автоматизована перевірка інваріантів історії поколінь і місць (РПО ЛР6 О6.3)
+      description: Перевіряє монотонність поколінь, відсутність прийнятих операцій від застарілого покоління, унікальність призначень та інваріанти місткості груп.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Область перевірки (production або unsafe_test)
+          schema:
+            type: string
+            enum: [production, unsafe_test]
+      responses:
+        "200":
+          description: Результат перевірки інваріантів ok та список порушень
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CoordinatorHistoryCheckResponse"
+        "401":
+          description: Відсутній або недійсний службовий Bearer-токен РПО
           content:
             application/problem+json:
               schema:

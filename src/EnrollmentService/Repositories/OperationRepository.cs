@@ -63,10 +63,12 @@ public sealed record OperationRecord(
 public sealed class OperationRepository
 {
     private readonly IDbConnectionFactory _connectionFactory;
+    private readonly NotificationRepository _notificationRepo;
 
-    public OperationRepository(IDbConnectionFactory connectionFactory)
+    public OperationRepository(IDbConnectionFactory connectionFactory, NotificationRepository? notificationRepo = null)
     {
         _connectionFactory = connectionFactory;
+        _notificationRepo = notificationRepo ?? new NotificationRepository(connectionFactory, new OutboxRepository());
     }
 
     public async Task<OperationRecord?> GetByIdForOwnerAsync(
@@ -292,26 +294,19 @@ public sealed class OperationRepository
         NpgsqlTransaction tx,
         CancellationToken cancellationToken = default)
     {
-        string payloadJson = JsonSerializer.Serialize(payload);
-
-        await using var cmd = new NpgsqlCommand(@"
-            INSERT INTO notifications (
-                user_id, student_id, enrollment_id, operation_id, kind, title, message, payload, created_at
-            ) VALUES (
-                @userId, @studentId, @enrollmentId, @operationId, @kind, @title, @message, @payload::jsonb, @createdAt
-            )
-            ON CONFLICT (operation_id, kind) WHERE operation_id IS NOT NULL DO NOTHING;", conn, tx);
-        cmd.Parameters.AddWithValue("userId", userId);
-        cmd.Parameters.AddWithValue("studentId", studentId);
-        cmd.Parameters.AddWithValue("enrollmentId", enrollmentId);
-        cmd.Parameters.AddWithValue("operationId", operationId);
-        cmd.Parameters.AddWithValue("kind", kind);
-        cmd.Parameters.AddWithValue("title", title);
-        cmd.Parameters.AddWithValue("message", message);
-        cmd.Parameters.Add(new NpgsqlParameter("payload", NpgsqlDbType.Text) { Value = payloadJson });
-        cmd.Parameters.AddWithValue("createdAt", createdAt);
-
-        await cmd.ExecuteNonQueryAsync(cancellationToken);
+        await _notificationRepo.InsertNotificationWithOutboxAsync(
+            userId,
+            studentId,
+            enrollmentId,
+            operationId,
+            kind,
+            title,
+            message,
+            payload,
+            createdAt,
+            conn,
+            tx,
+            cancellationToken);
     }
 
     private static OperationRecord MapRecord(NpgsqlDataReader reader) => new(

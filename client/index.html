@@ -3,156 +3,18 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>С10 — Запис на вибіркові дисципліни (ЛР1–ЛР4: Web + РПО)</title>
-    <style>
-        :root {
-            --bg: #f4f6f9;
-            --card: #ffffff;
-            --text: #1e293b;
-            --muted: #64748b;
-            --primary: #1d4ed8;
-            --primary-hover: #1e40af;
-            --danger: #b91c1c;
-            --success: #15803d;
-            --warning: #b45309;
-            --border: #e2e8f0;
-            --accent-web: #0f766e;
-        }
-        * { box-sizing: border-box; }
-        body {
-            margin: 0;
-            padding: 24px;
-            font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-            background: var(--bg);
-            color: var(--text);
-            line-height: 1.5;
-        }
-        .container { max-width: 1340px; margin: 0 auto; }
-        header {
-            display: flex;
-            flex-wrap: wrap;
-            justify-content: space-between;
-            align-items: center;
-            background: var(--card);
-            padding: 18px 24px;
-            border-radius: 8px;
-            border: 1px solid var(--border);
-            margin-bottom: 20px;
-            gap: 12px;
-        }
-        h1 { margin: 0; font-size: 20px; }
-        .subtitle { color: var(--muted); font-size: 13px; margin-top: 4px; }
-        .section-banner {
-            background: #0f172a;
-            color: #f8fafc;
-            padding: 12px 18px;
-            border-radius: 8px;
-            margin: 22px 0 14px 0;
-            font-weight: 600;
-            font-size: 15px;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-        }
-        .section-banner.web { background: #115e59; }
-        .auth-bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-        input, select, button {
-            padding: 8px 12px;
-            border: 1px solid var(--border);
-            border-radius: 6px;
-            font-size: 13px;
-        }
-        button {
-            background: var(--primary);
-            color: #fff;
-            border: none;
-            cursor: pointer;
-            font-weight: 500;
-        }
-        button:hover { background: var(--primary-hover); }
-        button.secondary { background: #475569; }
-        button.teal { background: var(--accent-web); }
-        button.danger { background: var(--danger); }
-        .grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
-            gap: 20px;
-            margin-bottom: 20px;
-        }
-        .card {
-            background: var(--card);
-            padding: 20px;
-            border-radius: 8px;
-            border: 1px solid var(--border);
-        }
-        .card h2 {
-            margin-top: 0;
-            font-size: 16px;
-            border-bottom: 1px solid var(--border);
-            padding-bottom: 10px;
-        }
-        table {
-            width: 100%;
-            border-collapse: collapse;
-            font-size: 13px;
-        }
-        th, td {
-            text-align: left;
-            padding: 7px 9px;
-            border-bottom: 1px solid var(--border);
-        }
-        th { color: var(--muted); font-weight: 600; }
-        .badge {
-            display: inline-block;
-            padding: 2px 8px;
-            border-radius: 4px;
-            font-size: 12px;
-            font-weight: 600;
-        }
-        .badge-ok { background: #dcfce7; color: var(--success); }
-        .badge-err { background: #fee2e2; color: var(--danger); }
-        .badge-warn { background: #fef3c7; color: var(--warning); }
-        .form-row {
-            display: flex;
-            flex-direction: column;
-            gap: 5px;
-            margin-bottom: 10px;
-        }
-        .log-box {
-            background: #0f172a;
-            color: #e2e8f0;
-            font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-            font-size: 12px;
-            padding: 12px;
-            border-radius: 6px;
-            height: 220px;
-            overflow-y: auto;
-            white-space: pre-wrap;
-        }
-        .metrics-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
-            gap: 10px;
-            margin-bottom: 14px;
-        }
-        .stat-box {
-            background: #f8fafc;
-            border: 1px solid var(--border);
-            padding: 10px;
-            border-radius: 6px;
-        }
-        .stat-label { font-size: 12px; color: var(--muted); }
-        .stat-val { font-size: 17px; font-weight: 700; margin-top: 4px; }
-    </style>
+    <title>С10 — Запис на вибіркові дисципліни (ЛР1–ЛР6: Web + РПО)</title>
+    <link rel="stylesheet" href="styles.css">
 </head>
 <body>
 <div class="container">
     <header>
         <div>
-            <h1>С10. Запис на вибіркові дисципліни — Окремий клієнт поза Compose (ЛР1–ЛР4: Web + РПО)</h1>
+            <h1>С10. Запис на вибіркові дисципліни — Окремий клієнт поза Compose (ЛР1–ЛР6: Web + РПО)</h1>
             <div class="subtitle">
-                Зінківський Тимур Євгенійович (ІТІНФ-23-2) | Nginx (app-a + app-b) + PostgreSQL + Kafka + Ray + Spark |
+                Зінківський Тимур Євгенійович (ІТІНФ-23-2) | Nginx (app-a/b + gateway-a/b) + PostgreSQL + Kafka + Ray + Spark + etcd |
                 <span id="testOverridesBadge" class="badge badge-ok">Режим: перевірка...</span>
+                <span id="featureSecondChoiceBadge" class="badge badge-warn">SECOND_CHOICE: перевірка...</span>
             </div>
         </div>
         <div class="auth-bar">
@@ -237,6 +99,16 @@
                 </select>
             </div>
             <div class="form-row">
+                <label for="webSecondChoiceGroupSelect">Другий вибір (second_choice_group_id, Web ЛР6 О6.1):</label>
+                <select id="webSecondChoiceGroupSelect">
+                    <option value="">(Не вказувати — стандартний запит v1)</option>
+                    <option value="DISC-LR6-SEC-OPEN">DISC-LR6-SEC-OPEN (Реактивні мікросервіси — 4.0 ЄКТС)</option>
+                    <option value="DISC-SEC-03">DISC-SEC-03 (Кібербезпека хмарних інфраструктур — 5.0 ЄКТС)</option>
+                    <option value="DISC-DB-01">DISC-DB-01 (Високонавантажені бази даних — 4.0 ЄКТС)</option>
+                    <option value="DISC-AI-02">DISC-AI-02 (Методи штучного інтелекту — 5.0 ЄКТС)</option>
+                </select>
+            </div>
+            <div class="form-row">
                 <label for="traceparentInput">Заголовок W3C traceparent (Д1.4):</label>
                 <input type="text" id="traceparentInput" value="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01">
             </div>
@@ -284,6 +156,54 @@
                 <tbody id="webEnrollmentsTableBody"></tbody>
             </table>
             <div id="webCursorLog" class="log-box" style="margin-top: 12px; height: 140px;">Журнал посторінкового обходу курсора next_cursor...</div>
+        </div>
+    </div>
+
+    <div class="grid">
+        <!-- Web Панель 4: Live сповіщення WebSocket та стрічка відновлення (Web ЛР5 О5.1–О5.4) -->
+        <div class="card">
+            <h2>А4. Сповіщення наживо через WebSocket і відновлення стрічки (POST /v1/ws-tickets, /v1/ws, /v1/me/notifications — Web ЛР5 О5.1–О5.4)</h2>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px;">
+                <span id="wsStatusBadge" class="badge badge-warn">WS: Відключено</span>
+                <span id="wsLastPositionLabel" class="badge badge-ok">Позиція: 0</span>
+                <button class="teal" id="btnWsConnect">Підключитися (WS + catch-up)</button>
+                <button class="secondary" id="btnWsDisconnect">Відключити</button>
+                <button class="secondary" id="btnLoadNotificationsHistory">Дочитати історію</button>
+                <button class="secondary" id="btnWatchSelectedGroup">Стежити за групою (/watch)</button>
+            </div>
+            <table>
+                <thead>
+                <tr>
+                    <th>Поз.</th>
+                    <th>Тип (kind)</th>
+                    <th>Повідомлення та деталі</th>
+                    <th>Час</th>
+                </tr>
+                </thead>
+                <tbody id="wsNotificationsBody"></tbody>
+            </table>
+            <div id="wsClientLog" class="log-box" style="margin-top: 12px; height: 130px;">Журнал WebSocket-клієнта (квиток, шлюз, буфер, head, дочитування, reconnect)...</div>
+        </div>
+
+        <!-- Web Панель 5: Наміри другого вибору (Web ЛР6 О6.1) -->
+        <div class="card">
+            <h2>А5. Другий вибір на випадок недоступності першого (/v1/second-choices — Web ЛР6 О6.1)</h2>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px;">
+                <button class="teal" id="btnCreateStandaloneSecondChoice">Зберегти окремий другий вибір (POST /v1/second-choices)</button>
+                <button class="secondary" id="btnRefreshSecondChoices">Оновити список</button>
+            </div>
+            <table>
+                <thead>
+                <tr>
+                    <th>Перший вибір</th>
+                    <th>Другий вибір</th>
+                    <th>Статус</th>
+                    <th>Ознаки (owner/gen)</th>
+                    <th>Дія</th>
+                </tr>
+                </thead>
+                <tbody id="secondChoicesTableBody"></tbody>
+            </table>
         </div>
     </div>
 
@@ -368,7 +288,21 @@
             <div id="metricsRaw" class="log-box">Завантаження метрик...</div>
         </div>
     </div>
+
+    <div class="grid">
+        <!-- Панель 5: Spark Streaming Панель та Координатор etcd (РПО ЛР5 О5.2–О5.5 та ЛР6 О6.1–О6.3) -->
+        <div class="card">
+            <h2>Б5. Панель потокових вікон Spark та координатор etcd (/v1/panel, /v1/coordinator, /v1/history/check — РПО ЛР5–ЛР6)</h2>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px;">
+                <button id="btnRefreshStreamVsBatch">Порівняти Stream (/v1/panel) vs Batch (/v1/panel/batch)</button>
+                <button class="secondary" id="btnRefreshCoordinatorState">Оновити координатора etcd та аудит (/v1/history/check)</button>
+                <span id="dpcCoordOwnerBadge" class="badge badge-warn">Координатор: —</span>
+                <span id="dpcHistoryOkBadge" class="badge badge-warn">History check: —</span>
+            </div>
+            <div id="dpcLr5Lr6Log" class="log-box" style="height: 200px;">Натисніть кнопку для перевірки фіналізованих вікон 60с/10с та стану координатора...</div>
+        </div>
+    </div>
 </div>
-<script src="api.js"></script>
+<script type="module" src="api.js"></script>
 </body>
 </html>

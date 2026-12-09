@@ -12,6 +12,9 @@ public sealed class CreateWebEnrollmentDto
     [JsonPropertyName("group_id")]
     public string? GroupId { get; set; }
 
+    [JsonPropertyName("second_choice_group_id")]
+    public string? SecondChoiceGroupId { get; set; }
+
     [JsonPropertyName("student_id")]
     public string? StudentId { get; set; }
 

@@ -33,17 +33,54 @@ public static class DiagnosticsEndpoints
         }));
 
         // ПУНКТ О1.6 (Web) та О1.2 (РПО): Службовий маршрут перевірки живучості GET /health
-        app.MapGet("/health", (EnrollmentWorkerPool workerPool, IBoundedRequestQueue queue, ServiceOptions opts) =>
+        app.MapGet("/health", (EnrollmentWorkerPool workerPool, GatewayConnectionRegistry gatewayRegistry, IBoundedRequestQueue queue, ServiceOptions opts) =>
         {
+            bool shuttingDown = workerPool.IsShuttingDown || gatewayRegistry.IsDraining;
             return Results.Ok(new
             {
-                status = workerPool.IsShuttingDown ? "shutting_down" : "ok",
+                status = shuttingDown ? "shutting_down" : "ok",
                 instance_id = opts.InstanceId,
+                instance = opts.InstanceId,
                 timestamp_utc = DateTimeOffset.UtcNow,
                 queue_length = queue.Count,
                 queue_capacity = queue.Capacity,
                 allow_test_overrides = opts.AllowTestOverrides
             });
+        });
+
+        // Web ЛР6 (О6.3): Маршрут готовності приймати запити GET /ready (окремо від /health)
+        // Повертає 200 OK коли БД доступна і процес не завершується, та 503 після SIGTERM або недоступності БД.
+        app.MapGet("/ready", async (
+            HttpContext ctx,
+            Repositories.IDbConnectionFactory connectionFactory,
+            EnrollmentWorkerPool workerPool,
+            GatewayConnectionRegistry gatewayRegistry,
+            ServiceOptions opts) =>
+        {
+            if (workerPool.IsShuttingDown || gatewayRegistry.IsDraining)
+            {
+                ctx.Response.Headers["Retry-After"] = "1";
+                return Results.Json(
+                    new { status = "draining", instance = opts.InstanceId },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+
+            try
+            {
+                using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+                pingCts.CancelAfter(TimeSpan.FromSeconds(2));
+                await using var conn = await connectionFactory.OpenConnectionAsync(pingCts.Token);
+                await using var cmd = new Npgsql.NpgsqlCommand("SELECT 1;", conn);
+                await cmd.ExecuteScalarAsync(pingCts.Token);
+                return Results.Ok(new { status = "ready", instance = opts.InstanceId });
+            }
+            catch
+            {
+                ctx.Response.Headers["Retry-After"] = "1";
+                return Results.Json(
+                    new { status = "database_unavailable", instance = opts.InstanceId },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
         });
 
         // ПУНКТ О1.5 та Д1.2 (РПО): Службовий маршрут GET /metrics (JSON)

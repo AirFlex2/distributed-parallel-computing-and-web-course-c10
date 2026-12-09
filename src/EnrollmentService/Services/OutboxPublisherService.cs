@@ -4,9 +4,10 @@ using EnrollmentService.Repositories;
 namespace EnrollmentService.Services;
 
 /// <summary>
-/// Окремий процес публікатора Transactional Outbox (Web О4.2, О4.4).
-/// Читає неопубліковані події порціями через FOR UPDATE SKIP LOCKED, публікує до Kafka (domain-events)
-/// з ключем entity_id та позначає published_at лише після підтвердження брокера.
+/// Окремий процес публікатора Transactional Outbox (Web О4.2, О4.4, О5.1–О5.2, О6.3, РПО ЛР5).
+/// Читає неопубліковані події порціями через FOR UPDATE SKIP LOCKED, маршрутизує в потрібний топік
+/// (domain-events, notifications, enrollments) і позначає published_at виключно після підтвердження Kafka.
+/// При SIGTERM (О6.3) припиняє взяття нових порцій і дофіксовує підтвердження вже відправлених подій.
 /// </summary>
 public sealed class OutboxPublisherService
 {
@@ -43,7 +44,9 @@ public sealed class OutboxPublisherService
         StructuredJsonLogger.LogEvent(_options.InstanceId, "publisher_started", new Dictionary<string, object?>
         {
             ["bootstrap_servers"] = _options.KafkaBootstrapServers,
-            ["topic"] = _options.KafkaDomainEventsTopic,
+            ["domain_topic"] = _options.KafkaDomainEventsTopic,
+            ["notifications_topic"] = _options.KafkaNotificationsTopic,
+            ["enrollments_topic"] = _options.KafkaEnrollmentsTopic,
             ["batch_size"] = _options.OutboxBatchSize
         });
 
@@ -51,7 +54,7 @@ public sealed class OutboxPublisherService
         {
             try
             {
-                int publishedCount = await PublishNextBatchAsync(producer, cancellationToken);
+                int publishedCount = await PublishNextBatchInternalAsync(producer, topicFilter: null, cancellationToken);
                 if (publishedCount == 0)
                 {
                     await Task.Delay(_options.OutboxPollIntervalMs, cancellationToken);
@@ -67,14 +70,44 @@ public sealed class OutboxPublisherService
                 {
                     ["error"] = ex.Message
                 });
-                await Task.Delay(1500, cancellationToken);
+                try
+                {
+                    await Task.Delay(1500, cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
             }
         }
+
+        StructuredJsonLogger.LogEvent(_options.InstanceId, "publisher_stopped", new Dictionary<string, object?>
+        {
+            ["reason"] = "graceful_shutdown"
+        });
     }
 
-    public async Task<int> PublishNextBatchAsync(
+    /// <summary>
+    /// Публікує наступну порцію доменних подій (domain-events), зберігаючи сумісність з тестами Web ЛР4.
+    /// </summary>
+    public Task<int> PublishNextBatchAsync(
         IProducer<string, string> producer,
         CancellationToken cancellationToken = default)
+        => PublishNextBatchInternalAsync(producer, topicFilter: "domain-events", cancellationToken);
+
+    /// <summary>
+    /// Публікує наступну порцію подій (для всіх топіків або вказаного фільтра).
+    /// </summary>
+    public Task<int> PublishNextBatchAsync(
+        IProducer<string, string> producer,
+        string? topicFilter,
+        CancellationToken cancellationToken = default)
+        => PublishNextBatchInternalAsync(producer, topicFilter, cancellationToken);
+
+    private async Task<int> PublishNextBatchInternalAsync(
+        IProducer<string, string> producer,
+        string? topicFilter,
+        CancellationToken cancellationToken)
     {
         await using var conn = await _connectionFactory.OpenConnectionAsync(cancellationToken);
         await using var tx = await conn.BeginTransactionAsync(cancellationToken);
@@ -83,7 +116,8 @@ public sealed class OutboxPublisherService
             _options.OutboxBatchSize,
             conn,
             tx,
-            cancellationToken);
+            cancellationToken,
+            topicFilter);
 
         if (batch.Count == 0)
         {
@@ -100,16 +134,32 @@ public sealed class OutboxPublisherService
 
         foreach (var evt in batch)
         {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            string targetTopic = evt.Topic switch
+            {
+                "domain-events" => _options.KafkaDomainEventsTopic,
+                "notifications" => _options.KafkaNotificationsTopic,
+                "enrollments" => _options.KafkaEnrollmentsTopic,
+                _ => evt.Topic
+            };
+            string key = string.IsNullOrWhiteSpace(evt.PartitionKey) ? evt.EntityId : evt.PartitionKey!;
+
             try
             {
+                // Не перериваємо ProduceAsync посеред очікування брокера на перших мілісекундах SIGTERM — завершуємо поточний запис безпечно
+                using var sendCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 var delivery = await producer.ProduceAsync(
-                    _options.KafkaDomainEventsTopic,
+                    targetTopic,
                     new Message<string, string>
                     {
-                        Key = evt.EntityId,
+                        Key = key,
                         Value = evt.PayloadJson
                     },
-                    cancellationToken);
+                    sendCts.Token);
 
                 if (delivery.Status == PersistenceStatus.Persisted)
                 {
@@ -118,6 +168,7 @@ public sealed class OutboxPublisherService
                     {
                         ["event_id"] = evt.EventId.ToString("D"),
                         ["event_type"] = evt.EventType,
+                        ["topic"] = targetTopic,
                         ["entity_id"] = evt.EntityId,
                         ["partition"] = delivery.Partition.Value,
                         ["offset"] = delivery.Offset.Value
@@ -132,7 +183,7 @@ public sealed class OutboxPublisherService
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                throw;
+                break;
             }
             catch (Exception ex)
             {
@@ -142,6 +193,7 @@ public sealed class OutboxPublisherService
                 {
                     ["event_id"] = evt.EventId.ToString("D"),
                     ["event_type"] = evt.EventType,
+                    ["topic"] = targetTopic,
                     ["entity_id"] = evt.EntityId,
                     ["error"] = ex.Message
                 });
@@ -149,19 +201,20 @@ public sealed class OutboxPublisherService
             }
         }
 
+        // Важливо для О6.3: якщо частину подій вже підтверджено Kafka до SIGTERM, обов'язково комітимо published_at з CancellationToken.None
         if (publishedIds.Count > 0)
         {
-            await _outboxRepo.MarkPublishedAsync(publishedIds, DateTimeOffset.UtcNow, conn, tx, cancellationToken);
+            await _outboxRepo.MarkPublishedAsync(publishedIds, DateTimeOffset.UtcNow, conn, tx, CancellationToken.None);
         }
 
         if (failedIds.Count > 0)
         {
-            await _outboxRepo.RecordPublishFailureAsync(failedIds, lastError ?? "Kafka broker unavailable", conn, tx, cancellationToken);
+            await _outboxRepo.RecordPublishFailureAsync(failedIds, lastError ?? "Kafka broker unavailable", conn, tx, CancellationToken.None);
         }
 
-        await tx.CommitAsync(cancellationToken);
+        await tx.CommitAsync(CancellationToken.None);
 
-        if (failedIds.Count > 0)
+        if (failedIds.Count > 0 && !cancellationToken.IsCancellationRequested)
         {
             await Task.Delay(1500, cancellationToken);
         }

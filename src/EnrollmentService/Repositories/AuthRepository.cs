@@ -173,4 +173,61 @@ public sealed class AuthRepository
         int rows = await cmd.ExecuteNonQueryAsync(cancellationToken);
         return rows > 0;
     }
+
+    public async Task<bool> RevokeTokenWithOutboxAsync(
+        string tokenHash,
+        string userId,
+        OutboxRepository outboxRepo,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _connectionFactory.OpenConnectionAsync(cancellationToken);
+        await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+
+        await using var cmd = new NpgsqlCommand(@"
+            UPDATE web_auth_tokens
+            SET revoked_at = NOW()
+            WHERE token_hash = @tokenHash
+              AND revoked_at IS NULL;", conn, tx);
+        cmd.Parameters.AddWithValue("tokenHash", tokenHash);
+        int rows = await cmd.ExecuteNonQueryAsync(cancellationToken);
+
+        DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+        await outboxRepo.InsertEventAsync(
+            Guid.NewGuid(),
+            "session.revoked",
+            "session",
+            tokenHash,
+            1,
+            nowUtc,
+            new
+            {
+                message_type = "session.revoked",
+                user_id = userId,
+                session_token_hash = tokenHash,
+                occurred_at = nowUtc.UtcDateTime.ToString("O")
+            },
+            conn,
+            tx,
+            cancellationToken,
+            topic: "notifications",
+            partitionKey: userId);
+
+        await tx.CommitAsync(cancellationToken);
+        return rows > 0;
+    }
+
+    public async Task<bool> IsSessionActiveAsync(string tokenHash, CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _connectionFactory.OpenConnectionAsync(cancellationToken);
+        await using var cmd = new NpgsqlCommand(@"
+            SELECT EXISTS(
+                SELECT 1
+                FROM web_auth_tokens
+                WHERE token_hash = @tokenHash
+                  AND revoked_at IS NULL
+                  AND expires_at > NOW()
+            );", conn);
+        cmd.Parameters.AddWithValue("tokenHash", tokenHash);
+        return await cmd.ExecuteScalarAsync(cancellationToken) is true;
+    }
 }

@@ -563,9 +563,10 @@ public sealed class EnrollmentRequestRepository
 
     public async Task ResetRequestsAsync(
         NpgsqlConnection conn,
+        NpgsqlTransaction? tx = null,
         CancellationToken cancellationToken = default)
     {
-        await using var cmd = new NpgsqlCommand("DELETE FROM enrollment_requests;", conn);
+        await using var cmd = new NpgsqlCommand("DELETE FROM enrollment_requests;", conn, tx);
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 }

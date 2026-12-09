@@ -144,9 +144,10 @@ public sealed class DecanateRepository
 
     public async Task ResetRosterAsync(
         NpgsqlConnection conn,
+        NpgsqlTransaction? tx = null,
         CancellationToken cancellationToken = default)
     {
-        await using var cmd = new NpgsqlCommand(@"DELETE FROM dpc_applied_effects; DELETE FROM decanate_roster;", conn);
+        await using var cmd = new NpgsqlCommand(@"DELETE FROM dpc_applied_effects; DELETE FROM decanate_roster;", conn, tx);
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 }

@@ -1,4 +1,4 @@
-# Конфігурація автоматизованої перевірки викладача (Web + РПО, ЛР1–ЛР4)
+# Конфігурація автоматизованої перевірки викладача (Web + РПО, ЛР1–ЛР6)
 # Створено суворо на основі joint/checks-template.yaml та специфікацій checks.example.yaml обох курсів.
 
 # ==============================================================================
@@ -21,6 +21,13 @@ web:
     - О3.4   # Сценарії входу, доступу та виходу в клієнті (POST /v1/auth/login, /v1/me, /v1/auth/logout)
     - О4.4   # Повторне доставлення, ідемпотентність, відмова після зовнішнього кроку та 503 без втрати чи дублікатів
     - О4.5   # UI для асинхронних операцій: 202, опитування з урахуванням Retry-After, фінальний стан і помилки
+    - О5.3   # Стрічка сповіщень з безпропускною монотонною позицією і відновлення пропусків (/v1/me/notifications, /head)
+    - О5.4   # Клієнт сповіщень у реальному часі з буферизацією під час з'єднання (client/api.js + client/index.html)
+    - О6.2   # Сумісність версій N та N+1 (--replay через docs/client-v1.json, фікстури Kafka v1)
+    - О6.4   # Поступове оновлення під навантаженням через /ready та виведення з балансування (<= 0.5% тех. помилок)
+  role_names:
+    user: user
+    staff: staff
   roles:
     staff-action:
       method: POST
@@ -28,6 +35,9 @@ web:
   instances:
     app-a: "http://localhost:8001"
     app-b: "http://localhost:8002"
+  gateways:
+    - "ws://localhost:8091"
+    - "ws://localhost:8092"
   services:
     nginx: nginx
     app-a: app-a
@@ -35,6 +45,8 @@ web:
     postgres: postgres
     publisher: publisher
     worker: worker
+    gateway-a: gateway-a
+    gateway-b: gateway-b
   simulator_down: "/admin/unavailable?seconds={seconds}"
   log_fields:
     time: time
@@ -60,17 +72,33 @@ dpc:
     - О4.1   # Генератор Parquet-даних, контрольний і основний набір даних із перекосом (skew)
     - О4.4   # Розширений аналіз перекосу ключів (salting) та порівняння із базовим Spark-планом
     - О4.5   # Відмовостійкість Spark під навантаженням: зупинка worker-1 і повторне обчислення без втрати результату
+    - О5.1   # Сценарії джерела подій Kafka `enrollments` і дедуплікація в межах водяного знака
+    - О5.3   # Вплив допустимого запізнення (WATERMARK_SECONDS 30s vs 60s) і стану потоку
+    - О6.3   # Старий власник після паузи (fencing поколінням, 409 stale_generation та перевірка історії)
   services:
     api: app-a
     postgres: postgres
     ray-head: ray-head
     ray-worker: ray-worker
     spark-worker-1: spark-worker-1
+    stream: stream
+    coordinator-a: coordinator-a
+    coordinator-b: coordinator-b
   reports:
     wait_field: job.state
     field: rows
     keys: [level, entity_id]
     tolerance: 1.0e-6
+  panel:
+    field: windows
+    keys: [discipline_id, window_start, window_end]
+  coordinators:
+    coordinator-a: coordinator-a
+    coordinator-b: coordinator-b
+  lease_ttl_s: 5
+  history:
+    check: /v1/history/check
+    ok_field: ok
   load_s: 10
   resource:
     path: /v1/group-seats/DISC-DPC-01

@@ -30,13 +30,14 @@ builder.Services.Configure<HostOptions>(opts =>
 bool migrateOnly = args.Contains("--migrate-only", StringComparer.OrdinalIgnoreCase);
 bool publisherMode = args.Contains("--publisher", StringComparer.OrdinalIgnoreCase);
 bool workerMode = args.Contains("--worker", StringComparer.OrdinalIgnoreCase);
-bool backgroundRunnerMode = migrateOnly || publisherMode || workerMode;
+bool gatewayMode = args.Contains("--gateway", StringComparer.OrdinalIgnoreCase);
+bool backgroundRunnerMode = migrateOnly || publisherMode || workerMode || gatewayMode;
 
 builder.Services
     .AddInfrastructureServices(builder.Configuration, out var serviceOptions)
     .AddRepositories()
     .AddApplicationServices()
-    .AddWorkerProcessing(backgroundRunnerMode)
+    .AddWorkerProcessing(backgroundRunnerMode, gatewayMode)
     .AddObservability();
 
 // П. 3 (Д1.4): Замінюємо стандартний ConsoleLifetime на no-op реалізацію, щоб Kestrel
@@ -108,23 +109,36 @@ if (publisherMode || workerMode)
     return;
 }
 
-// П. 3 (Д1.4): Перехоплення SIGTERM/SIGINT через PosixSignalRegistration.
-// Kestrel НЕ припиняє роботу завчасно, а продовжує приймати HTTP-з'єднання і відповідати 503,
-// поки воркери повністю дообробляють прийняту чергу, після чого викликається StopApplication().
+// П. 3 (Д1.4, О6.3): Перехоплення SIGTERM/SIGINT через PosixSignalRegistration.
+// Для API: Kestrel не припиняє роботу завчасно, а продовжує відповідати 503 на /ready і нові змінні запити,
+// поки активні задачі дообробляються, після чого викликається StopApplication().
+// Для Gateway: /ready -> 503, відкриті WebSocket закриваються кодом 1012, після чого шлюз завершує роботу.
 var workerPool = app.Services.GetRequiredService<EnrollmentWorkerPool>();
+var gatewayRegistry = app.Services.GetRequiredService<GatewayConnectionRegistry>();
+var lifetime = app.Services.GetRequiredService<IHostApplicationLifetime>();
 var signalRegistrations = new List<IDisposable>();
 try
 {
-    signalRegistrations.Add(PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx =>
+    void HandleShutdownSignal(PosixSignalContext ctx)
     {
         ctx.Cancel = true;
-        workerPool.InitiateShutdown();
-    }));
-    signalRegistrations.Add(PosixSignalRegistration.Create(PosixSignal.SIGINT, ctx =>
-    {
-        ctx.Cancel = true;
-        workerPool.InitiateShutdown();
-    }));
+        if (gatewayMode)
+        {
+            _ = Task.Run(async () =>
+            {
+                await gatewayRegistry.BeginShutdownDrainAsync(serviceOptions.InstanceId);
+                await Task.Delay(1500);
+                lifetime.StopApplication();
+            });
+        }
+        else
+        {
+            workerPool.InitiateShutdown();
+        }
+    }
+
+    signalRegistrations.Add(PosixSignalRegistration.Create(PosixSignal.SIGTERM, HandleShutdownSignal));
+    signalRegistrations.Add(PosixSignalRegistration.Create(PosixSignal.SIGINT, HandleShutdownSignal));
 }
 catch (PlatformNotSupportedException)
 {
@@ -171,17 +185,33 @@ app.UseStatusCodePages(async scContext =>
 app.UseMiddleware<GracefulShutdownMiddleware>();
 app.UseMiddleware<BearerAuthMiddleware>();
 
-// Реєстрація модульних HTTP-маршрутів
-app.MapDiagnosticsEndpoints();
-app.MapAuthEndpoints();
-app.MapEnrollmentEndpoints();
-app.MapOperationEndpoints();
-app.MapEnrollmentRequestEndpoints();
-app.MapGroupEndpoints();
-app.MapAdminEndpoints();
-app.MapComputeEndpoints();
-app.MapReportEndpoints();
-app.MapInternalReceiverEndpoints();
+if (gatewayMode)
+{
+    app.UseWebSockets(new WebSocketOptions
+    {
+        KeepAliveInterval = TimeSpan.FromSeconds(25)
+    });
+    app.MapDiagnosticsEndpoints();
+    app.MapGatewayWebSocketEndpoints();
+}
+else
+{
+    // Реєстрація модульних HTTP-маршрутів
+    app.MapDiagnosticsEndpoints();
+    app.MapAuthEndpoints();
+    app.MapNotificationEndpoints();
+    app.MapEnrollmentEndpoints();
+    app.MapSecondChoiceEndpoints();
+    app.MapOperationEndpoints();
+    app.MapEnrollmentRequestEndpoints();
+    app.MapGroupEndpoints();
+    app.MapAdminEndpoints();
+    app.MapComputeEndpoints();
+    app.MapReportEndpoints();
+    app.MapPanelEndpoints();
+    app.MapCoordinatorEndpoints();
+    app.MapInternalReceiverEndpoints();
+}
 
 app.Run();
 

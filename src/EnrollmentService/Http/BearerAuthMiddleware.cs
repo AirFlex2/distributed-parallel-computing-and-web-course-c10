@@ -26,10 +26,13 @@ public sealed class BearerAuthMiddleware
 
         PathString path = context.Request.Path;
 
-        // Публічні службові маршрути, які не потребують автентифікації (/, /health, /metrics, /v1/auth/login)
+        // Публічні службові маршрути, які не потребують автентифікації (/, /health, /ready, /metrics, /v1/auth/login, /v1/features, /v1/ws)
         if (path.Equals("/", StringComparison.Ordinal) ||
             path.Equals("/health", StringComparison.Ordinal) ||
+            path.Equals("/ready", StringComparison.OrdinalIgnoreCase) ||
             path.Equals("/metrics", StringComparison.OrdinalIgnoreCase) ||
+            path.Equals("/v1/features", StringComparison.OrdinalIgnoreCase) ||
+            path.Equals("/v1/ws", StringComparison.OrdinalIgnoreCase) ||
             path.StartsWithSegments("/v1/auth/login", StringComparison.OrdinalIgnoreCase))
         {
             await _next(context);
@@ -56,6 +59,8 @@ public sealed class BearerAuthMiddleware
 
         bool isWebOnlyRoute = path.StartsWithSegments("/v1/auth/logout", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/me", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/v1/ws-tickets", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/v1/second-choices", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/enrollments", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/operations", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/groups", StringComparison.OrdinalIgnoreCase)
@@ -64,6 +69,9 @@ public sealed class BearerAuthMiddleware
         bool isDpcServiceOnlyRoute = path.StartsWithSegments("/v1/admin", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/compute", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/reports", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/v1/panel", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/v1/coordinator", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/v1/history", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/internal", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/group-seats", StringComparison.OrdinalIgnoreCase)
             || path.StartsWithSegments("/v1/decanate-roster", StringComparison.OrdinalIgnoreCase)

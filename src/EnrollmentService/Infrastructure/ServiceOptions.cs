@@ -57,7 +57,7 @@ public sealed class ServiceOptions
     public string RayDispatcherUrl { get; set; } = string.Empty;
     public int RayTaskMaxRetries { get; set; } = 3;
     public string InternalReceiverUrl { get; set; } = "http://app-a:8080/v1/internal/ray-effect-receiver";
-    public string InternalReceiverSecret { get; set; } = "c10-ray-internal-receiver-2026";
+    public string InternalReceiverSecret { get; set; } = "c10-internal-ray-secret";
 
     // Web ЛР4 (О4.1–О4.4): Асинхронні операції, Kafka Transactional Outbox та зовнішній симулятор деканату
     public string KafkaBootstrapServers { get; set; } = "localhost:9094";
@@ -74,6 +74,25 @@ public sealed class ServiceOptions
     public string SparkRunnerUrl { get; set; } = "http://localhost:8095";
     public string SparkDefaultDataset { get; set; } = "main";
     public int SparkDefaultPartitions { get; set; } = 16;
+
+    // Web ЛР5 (О5.1–О5.4): WebSocket-шлюзи, квитки, стрічка сповіщень
+    public string KafkaNotificationsTopic { get; set; } = "notifications";
+    public string GatewayConsumerGroupId { get; set; } = "gateway-a";
+    public int WsTicketTtlSeconds { get; set; } = 30;
+    public int LowSeatsThreshold { get; set; } = 5;
+
+    // РПО ЛР5 (О5.1–О5.5): Потокова аналітика Spark Structured Streaming (Kafka enrollments -> panel)
+    public string KafkaEnrollmentsTopic { get; set; } = "enrollments";
+    public int StreamWatermarkSeconds { get; set; } = 60;
+    public string StreamKey { get; set; } = "default";
+
+    // Web ЛР6 (О6.1–О6.4) та РПО ЛР6 (О6.1–О6.3): Другий вибір С10, feature flag, etcd та fencing
+    public bool SecondChoiceEnabled { get; set; } = false;
+    public string EtcdUrl { get; set; } = "http://etcd:2379";
+    public string CoordinatorRoleKey { get; set; } = "/roles/assigner";
+    public string CoordinatorRoleName { get; set; } = "assigner";
+    public string CoordinatorInternalSecret { get; set; } = "c10-internal-coordinator-secret";
+    public bool FencingEnabled { get; set; } = true;
 
     public static ServiceOptions FromConfiguration(IConfiguration config)
     {
@@ -271,6 +290,44 @@ public sealed class ServiceOptions
             options.SparkDefaultDataset = config["SPARK_DEFAULT_DATASET"]!.Trim();
         if (int.TryParse(config["SPARK_DEFAULT_PARTITIONS"], out var sparkParts) && sparkParts >= 1)
             options.SparkDefaultPartitions = sparkParts;
+
+        if (!string.IsNullOrWhiteSpace(config["KAFKA_NOTIFICATIONS_TOPIC"]))
+            options.KafkaNotificationsTopic = config["KAFKA_NOTIFICATIONS_TOPIC"]!.Trim();
+        options.GatewayConsumerGroupId = FirstNonEmpty(config["GROUP_ID"], config["KAFKA_GATEWAY_GROUP_ID"], options.InstanceId) ?? "gateway-a";
+        if (int.TryParse(config["WS_TICKET_TTL_SECONDS"], out var wsTtl) && wsTtl >= 1)
+            options.WsTicketTtlSeconds = wsTtl;
+        if (int.TryParse(config["LOW_SEATS_THRESHOLD"], out var lowSeats) && lowSeats >= 0)
+            options.LowSeatsThreshold = lowSeats;
+
+        if (!string.IsNullOrWhiteSpace(config["KAFKA_ENROLLMENTS_TOPIC"]))
+            options.KafkaEnrollmentsTopic = config["KAFKA_ENROLLMENTS_TOPIC"]!.Trim();
+        if (int.TryParse(config["WATERMARK_SECONDS"], out var wmSec) && wmSec >= 0)
+            options.StreamWatermarkSeconds = wmSec;
+        if (!string.IsNullOrWhiteSpace(config["STREAM_KEY"]))
+            options.StreamKey = config["STREAM_KEY"]!.Trim();
+
+        if (bool.TryParse(config["SECOND_CHOICE_ENABLED"], out var secondChoiceFlag))
+            options.SecondChoiceEnabled = secondChoiceFlag;
+        else if (string.Equals(config["SECOND_CHOICE_ENABLED"]?.Trim(), "on", StringComparison.OrdinalIgnoreCase))
+            options.SecondChoiceEnabled = true;
+
+        if (!string.IsNullOrWhiteSpace(config["ETCD_URL"]))
+            options.EtcdUrl = config["ETCD_URL"]!.Trim().TrimEnd('/');
+        if (!string.IsNullOrWhiteSpace(config["COORDINATOR_ROLE_KEY"]))
+            options.CoordinatorRoleKey = config["COORDINATOR_ROLE_KEY"]!.Trim();
+        if (!string.IsNullOrWhiteSpace(config["COORDINATOR_ROLE_NAME"]))
+            options.CoordinatorRoleName = config["COORDINATOR_ROLE_NAME"]!.Trim();
+        if (!string.IsNullOrWhiteSpace(config["COORDINATOR_INTERNAL_SECRET"]))
+            options.CoordinatorInternalSecret = config["COORDINATOR_INTERNAL_SECRET"]!.Trim();
+
+        var fencingRaw = config["FENCING"]?.Trim();
+        if (!string.IsNullOrEmpty(fencingRaw))
+        {
+            bool requestedFencing = string.Equals(fencingRaw, "on", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(fencingRaw, "true", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(fencingRaw, "1", StringComparison.OrdinalIgnoreCase);
+            options.FencingEnabled = options.AllowTestOverrides ? requestedFencing : true;
+        }
 
         bool isProduction = string.Equals(config["ASPNETCORE_ENVIRONMENT"], "Production", StringComparison.OrdinalIgnoreCase)
             || string.Equals(config["DOTNET_ENVIRONMENT"], "Production", StringComparison.OrdinalIgnoreCase);

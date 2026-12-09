@@ -1,6 +1,6 @@
-# Детальна архітектура, механізми надійності та протоколи дослідів (C10, ЛР1–ЛР4)
+# Детальна архітектура, механізми надійності та протоколи дослідів (C10, ЛР1–ЛР6)
 
-Цей документ є технічним додатком до основного [README.md](../README.md) і містить розгорнуті схеми, опис внутрішніх механізмів синхронізації, діаграми станів та повні експериментальні таблиці за лабораторними роботами №1–4.
+Цей документ є технічним додатком до основного [README.md](../README.md) і містить розгорнуті схеми, структуру модулів, змінні середовища, межі керованих відмов та повні експериментальні таблиці за лабораторними роботами №1–6.
 
 ---
 
@@ -70,7 +70,7 @@ erDiagram
 ```
 
 - **Контрольована денормалізація і композитні FK (`005_composite_foreign_keys.sql`)**: атрибут `discipline_id` дублюється в `enrollment` та `decanate_roster` для часткового індексу `idx_enrollment_active_student_discipline(student_id, discipline_id) WHERE status IN ('held', 'confirmed')` і захищається складеним `FOREIGN KEY (group_id, discipline_id) REFERENCES discipline_group(id, discipline_id)`.
-- **Незмінність міграцій**: `DatabaseInitializer` звіряє SHA-256 кожного SQL-файлу (`001`–`014`) із таблицею `schema_migrations`. Проблема індексу `003` vs `004` виправлена за правилом roll-forward у `006_global_unique_idempotency_key.sql`.
+- **Незмінність міграцій**: `DatabaseInitializer` звіряє SHA-256 кожного SQL-файлу (`001`–`018`) із таблицею `schema_migrations`. Проблема індексу `003` vs `004` виправлена за правилом roll-forward у `006_global_unique_idempotency_key.sql`, а конкурентна гонка тригера позицій `notifications` із `016` — у `018_fix_notification_position_concurrency.sql` (збережено сумісність вставки для `v1-lr4` без явного передавання `position`).
 - **Масштабований тестовий пул Web О2.1 (`013_web_o21_500_students.sql`)**: додає 500 ізольованих студентів `student-web-o21-001`..`student-web-o21-500` (із синхронізацією у `web_users` тригером `trg_sync_student_to_web_users` з міграції `012`) без модифікації наявної міграції `011`.
 - **Точні величини та час**: ЄКТС зберігаються у `NUMERIC(3,1)` і обчислюються через `decimal`; часові мітки у `TIMESTAMPTZ` (UTC); часове вікно вибору $[opens\_at, closes\_at)$ перевіряється чистою функцією `EnrollmentDomainRules.IsWithinEnrollmentWindow` з урахуванням `Europe/Kyiv`.
 
@@ -260,3 +260,140 @@ sequenceDiagram
   - Під час виконання `baseline` на `main` (`active_workers = 2`, `completed_tasks_at_kill = 2`) о `2026-11-30T07:57:06.676Z` виконано примусову зупинку `docker compose kill spark-worker-1`.
   - В event-лозі зафіксовано втрату виконавця (`SparkListenerExecutorRemoved` для `Executor ID: "1"`, `SparkListenerBlockManagerRemoved`, `ExecutorLostFailure`: `worker lost: 172.18.0.12:40931 got disassociated`) і `failed_tasks = 2` у Stage 2 (`Tasks 3, 5`).
   - Уцілілий `executor 0` автоматично перерахував втрачені задачі й довів звіт до `state = done` за `15 502.76 мс` з нульовою розбіжністю проти еталона (`diffs = 0`). Після `docker compose up -d spark-worker-1` кластер повернувся до `aliveworkers = 2`.
+
+---
+
+## 7. Архітектура, контракти та протоколи дослідів ЛР5–ЛР6 (Web + РПО)
+
+### 7.1 Контур Web ЛР5 (О5.1–О5.4): WebSocket-шлюзи, квитки й монотонна стрічка
+
+- **Схема даних (`migrations/016_lr5_ws_notifications_and_streaming.sql`)**:
+  - `ws_tickets` (`ticket_hash`, `user_id`, `session_token_hash`, `expires_at`, `consumed_at`, `consumed_by_instance`) — атомарне одноразове споживання (`UPDATE ... RETURNING` у транзакції) зі строком дії 30 с та перевіркою активності конкретної сесії `web_auth_tokens`.
+  - `user_notification_counters` + тригер `trg_assign_notification_position()` — призначення суворо монотонного `position` (`1, 2, 3, ...`) за порядком `COMMIT` без пропусків навіть за дублікатів (`dedup_key`, `operation_id + kind`).
+  - `group_notification_subscriptions` — підписки студентів на відкриття групи (`group.enrollment_opened`) і залишок місць (`group.seats_remaining`, поріг `<= 5`).
+- **Зафіксовані живі результати Web О5.1–О5.4**:
+  - Матриця безпеки (усі перевірки до HTTP 101): валідний квиток через `ws://localhost:8080/v1/ws` -> `101 Open` + `hello`; без `?ticket=` -> `403 invalid_ws_ticket`; підроблений квиток / повторне використання на `gateway-b` / прострочений через 31 с квиток / Bearer-токен замість квитка -> `403 ws_ticket_rejected`; заборонений або порожній `Origin` -> `403 forbidden_origin`; витік `wst_...` у журналах `app-a/b`, `gateway-a/b` -> `0`.
+  - Дві сесії одного користувача (`S1` на `gateway-a`, `S2` на `gateway-b`): `POST /v1/auth/logout` для `S1` через Kafka-подію `session.revoked` (топік `notifications`, окремі consumer groups `gateway-a` і `gateway-b`) закрив `WS1` кодом `1008 PolicyViolation` (`Session revoked by logout`), тоді як `WS2` залишився `Open`.
+  - Доставка подій С10 та відновлення: `group.enrollment_opened` доставлено одночасно через `gateway-a` та `gateway-b` підписникові `student-lr5-4` (`0` доставки непідписаному `student-lr5-5`), після розриву та підтвердження заявки клієнт при перепідключенні до `gateway-b` отримав пропущені `group.enrollment_opened@1`, `group.seats_remaining@2`, `registration.succeeded@3` через `GET /v1/me/notifications?after=0`.
+  - Браузерний клієнт (`http://localhost:8081`): логін `student-lr5-1`, ручне підключення WS (`gateway-a`, `Позиція: 1`), перегляд `group.enrollment_opened`, підписка `/watch` -> `200`, дочитування `/me/notifications` -> `0` помилок консолі.
+
+### 7.2 Контур РПО ЛР5 (О5.1–О5.5): Spark Structured Streaming по Kafka `enrollments`
+
+- **Пайплайн (`spark/jobs/stream.py`, Scala 2.12)**: `readStream("kafka")` -> `withWatermark("event_time", WATERMARK_SECONDS)` -> `dropDuplicatesWithinWatermark(["event_id"])` -> `groupBy(window("event_time", "60 seconds", "10 seconds"), "discipline_id").agg(count(1))` -> `foreachBatch` із `ON CONFLICT DO UPDATE` у `stream_enrollment_windows`.
+- **Зафіксовані результати експериментів РПО О5.1–О5.5**:
+  - Фізичний план запиту підтвердив ланцюг `StreamingRelation` -> `EventTimeWatermark` -> `StreamingDeduplicateWithinWatermark` -> `StateStoreRestore` -> `StateStoreSave` -> `ForeachBatchSink`.
+  - `control` (`6` подій): `20` вікон у `/v1/panel`, `20` у `/v1/panel/batch`, `diffs = 0`, `tick_rows = 0`; подія `+00:09.999Z` врахована у `[T-50s, T+10s)`, а `+00:10.000Z` — виключно починаючи з `[T-40s, T+20s)`.
+  - `normal` (`30` унікальних подій) проти `duplicates` (`30` + `15` повторів `event_id`): обидва дали рівно `55` вікон, `batch_diffs = 0`, `diff_vs_normal = 0`.
+  - Порівняння `WATERMARK_SECONDS` (`30s` проти `60s`, однопартиційний топік, `late.jsonl` з подіями `T+15s, T+40s, T+45s, T+52s` після просування `T+95s`): при `30s` (`wm=T+65s`) відкинуто `numRowsDroppedByWatermark = 4` (`27` вікон, сума `36`); при `60s` (`wm=T+35s`) відкинуто `numRowsDroppedByWatermark = 1` і враховано `3` пізні події (`29` вікон, сума `54`).
+  - Відмова після COMMIT до checkpoint (`/faults/stream_after_db_commit_before_checkpoint` -> `fault.hit`, `batch_id=1`, `20` рядків у БД) + `docker compose kill stream` + рестарт: після відновлення лічильники не подвоїлись (`26/26` вікон, `diffs = 0`), а паралельний пакетний звіт `POST /v1/reports/main/refresh` (`salting`) завершився з `done` (`29` рядків) без зупинки `stream`.
+
+### 7.3 Контури Web ЛР6 (О6.1–О6.4) та РПО ЛР6 (О6.1–О6.3)
+
+- **Міграція та сумісність (`017_lr6_second_choice_and_coordinator.sql`, `docs/client-v1.json`)**:
+  - Попередня версія `c10-enrollment:v1-lr4` пройшла повний 7-кроковий повтор `docs/client-v1.json` поверх БД з міграціями `016–017` (`[200, 200, 201, 201, 200, 200, 200]`), включно зі зворотним відкатом `v2 -> v1-lr4` без втрати `second_choice_intents` (`2 -> 2` рядки).
+  - Прапорець `SECOND_CHOICE_ENABLED`: при `false` `POST /v1/second-choices` повертає `409 second_choice_disabled`; при `true` первинне бронювання з `second_choice_group_id` не зменшує `available` у другій групі (`DISC-LR6-SEC-OPEN`), а після підтвердження першого вибору намір переходить `standby_primary_held -> skipped_primary_obtained`.
+- **Поступове оновлення під навантаженням (`tools/rolling-update.ps1 -SkipBuild app-a app-b`)**:
+  - Живе оновлення `v1-lr4 -> v2` через почергове виведення з Nginx upstream, перевірку `GET /ready == 200` на `:8001`/`:8002` та повернення в пул під 4-потоковим змішаним HTTP-навантаженням (`GET` + `POST`/`cancel`): **`2 215` запитів, `2 215` успіхів (`2xx`), `0` 4xx, `0` 5xx/мережевих збоїв -> `technical_error_rate = 0%`** (поріг $\le 0.5\%$).
+  - При оновленні `gateway-a` відкритий WebSocket отримав `CLOSE|1012|Gateway gateway-a restarting` і перепідключився після відновлення шлюзу (`GET /ready == 200` на `:8091`).
+- **Координатор `etcd` і fencing поколінням (`G1=10` vs `G2=12`)**:
+  - `tools/etcd_watch.py` (`LEASE_TTL_S=5`, `KEEPALIVE_INTERVAL_S=1.5`) зафіксував двократний перехід ролі `coordinator-a (rev=2) -> coordinator-b (rev=4) -> coordinator-a (rev=6)`; пауза `etcd` спричинила `503` на `GET /v1/coordinator`, відновлення повернуло `200`.
+  - У досліді із зупинкою лідера (`faults/pause_before_assign_coordinator-a` + `docker compose pause coordinator-a`) `coordinator-b` перехопив роль із `G2=12` і призначив місце `student-lr6-4` у `DISC-LR6-SEC-TWO` (`seq=7`, `assign_accepted`); після `unpause` запізнілий виклик `coordinator-a` (`G1=10`) було заблоковано з **`409 stale_generation`** (`seq=8`, `assign_rejected`), а `/v1/history/check` підтвердив `ok=true` (`violations=0`).
+  - Ізольована демонстрація без fencing (`POST /v1/internal/coordinator/unsafe-sandbox-test`) зафіксувала порушення інваріанту в пісочниці (`scope=unsafe_test`, `ok=false`, `available=-1`), тоді як `scope=production` залишився `ok=true`.
+
+---
+
+## 8. Модульна структура, змінні середовища, межі відмов та контрольні досліди ЛР5–ЛР6
+
+### 8.1 Актуальна модульна архітектура кодової бази
+
+| Каталог / модуль | Призначення після організаційної декомпозиції |
+| :--- | :--- |
+| `src/EnrollmentService/Domain/` | Чисті правила предметної області С10 (`EnrollmentDomainRules`, `EnrollmentPolicy`, `Entities`, `ServiceResult`) |
+| `src/EnrollmentService/Services/Enrollment/` | Декомпозований життєвий цикл записів: `EnrollmentCreationService`, `EnrollmentModificationService`, `EnrollmentQueryService`, `RosterConfirmationService`, фасад `EnrollmentService` |
+| `src/EnrollmentService/Services/Coordination/` | Координатор другого вибору: `CoordinatorGenerationService`, `SecondChoiceAssignmentService`, `CoordinatorHistoryService`, `FencingExperimentService`, фасад `CoordinatorService` |
+| `src/EnrollmentService/Services/Registration/` | Kafka-воркер та зовнішній клієнт: `ExternalDecanateClient`, `RegistrationEventHandler`, `KafkaRegistrationWorkerService` |
+| `src/EnrollmentService/Repositories/` | Прямий доступ Npgsql без ORM: `EnrollmentRowMapper`, `StudentRepository`, `WebIdempotencyRepository`, `EnrollmentExpirationRepository`, `EnrollmentRepository`, `NotificationRepository`, `CoordinatorRepository` тощо |
+| `src/EnrollmentService/Endpoints/` | Minimal API з явними приватними обробниками (`EnrollmentEndpoints`, `EnrollmentRequestEndpoints`, `NotificationEndpoints`, `GatewayWebSocketEndpoints`, `CoordinatorEndpoints`, `PanelEndpoints`, `ComputeEndpoints`, `ReportEndpoints`, `DiagnosticsEndpoints`) |
+| `client/` та `client/modules/` | Відокремлений ESM-клієнт (`index.html`, `styles.css`, `api.js`, `serve.mjs`) і модулі `state.js`, `http.js`, `auth.js`, `notifications.js`, `registrations.js`, `enrollments.js`, `second-choice.js`, `dpc.js`, `analytics.js`, `experiments.js` |
+| `migrations/` | 18 версіонованих SQL-міграцій `001`–`018` (включно з `018_fix_notification_position_concurrency.sql`) із контролем SHA-256 |
+| `scripts/verification/` | Модульний оркестратор `scripts/verify_all.ps1` та 10 модулів з явним передаванням контексту `$Ctx`: `Common.ps1`, `Preflight.ps1`, `DpcLab1.ps1`, `WebLab1To3.ps1`, `DpcLab2To4.ps1`, `WebLab4.ps1`, `JointScenario.ps1`, `WebLab5To6.ps1`, `DpcLab5.ps1` (недеструктивний ізольований Spark Streaming), `DpcLab6.ps1` |
+| `tests/` | Автотести xUnit (`EnrollmentService.Tests`, декомпозовані `partial class` файли `E2EHttpEndpointTests.*.cs` та `WebLab4AsyncOutboxTests.*.cs`) і модульні JS-тести (`tests/client/notifications.test.mjs`) |
+
+### 8.2 Стек сервісів Docker Compose (21 сервіс) та маршрути API
+
+```mermaid
+flowchart LR
+    Client["Web UI :3000 (JS ES6 Modules)"] -->|CORS + Bearer| Nginx["Nginx :8080 / :8000"]
+    Nginx -->|/v1/auth, /enrollments, /second-choices| WebNodes["app-a :8001 & app-b :8002"]
+    Nginx -->|"GET /v1/enrollment-requests/{id} failover"| AppB["app-b :8002"]
+    Nginx -->|"POST /v1/enrollment-requests, /compute, /metrics"| AppA["app-a :8001"]
+    Nginx -->|ws://localhost:8080/v1/ws| GW["gateway-a :8091 & gateway-b :8092"]
+    WebNodes --> Postgres[("PostgreSQL 16 :5432 (001-018)")]
+    Postgres --> Publisher["publisher (--publisher)"]
+    Publisher -->|"domain-events / notifications / enrollments"| Kafka["Apache Kafka 3.9 KRaft"]
+    Kafka --> Worker["worker (--worker) + external-sim :8090"]
+    Kafka --> GW
+    Kafka --> Stream["Spark Streaming 3.5.5 (stream :4041)"]
+    AppA -->|"DPC_EXECUTION_BACKEND=ray"| RayHead["ray-head :8266"]
+    RayHead --> RayWorkers["ray-worker & ray-worker-2 (по 2 CPU)"]
+    WebNodes --> SparkRunner["spark-runner :8095"]
+    SparkRunner --> SparkCluster["spark-master :8280 + worker-1/2"]
+    Etcd["etcd v3.5.18 :2379"] --> Coord["coordinator-a & coordinator-b"]
+    Coord --> AppA
+```
+
+### 8.3 Повна таблиця змінних середовища (`.env.example` / `compose.yaml`)
+
+| Змінна | Значення за замовчуванням | Призначення |
+| :--- | :--- | :--- |
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | `dpc_user` / `dpc_password` / `dpc_c10` | Параметри PostgreSQL (рядок підключення формується у форматі `DATABASE_URL` / `DB_CONNECTION_STRING`) |
+| `API_AUTH_TOKEN` (`API_TOKEN`) | `secret-c10-token-2026` | Службовий Bearer-токен контуру РПО (`GET /metrics` відкритий без токена) |
+| `QUEUE_CAPACITY` / `WORKERS` / `IN_FLIGHT_LIMIT` | `100` / `3` / `3` | Місткість черги РПО, кількість воркерів і ліміт одночасних Ray-задач |
+| `DPC_EXECUTION_BACKEND` (`EXECUTION`) / `RECEIVER_DELAY_MS` | `ray` / `0` | Бекенд задач РПО (`ray` \| `local`) і затримка (мс) у приймачі ефектів поза транзакцією |
+| `FAULTS` / `FAULTS_DIR` (`FAULT_DIR`) | `on` / `/faults` | Керована ін'єкція збоїв у спільному томі `/faults` |
+| `ALLOW_TEST_OVERRIDES` / `UNSAFE_MODE` / `RESOURCE_MODE` | `false` / `false` / `locked` | Дозвіл `/v1/admin/reset` і sandbox-експериментів; у штатному режимі заблоковано (`403`) |
+| `CORS_ALLOWED_ORIGINS` (`CLIENT_ORIGIN`) / `AUTH_TOKEN_TTL_MINUTES` | `http://localhost:3000,8081,8083` / `120` | Білий список Origin (без `*`) та TTL непрозорих серверних токенів `wbt_...` |
+| `REGISTRATION_EXECUTION_MODE` / `KAFKA_BOOTSTRAP_SERVERS` | `kafka_outbox` / `broker:9092` | Асинхронний outbox-канал Web ЛР4 або прямий канал `dpc_queue` |
+| `KAFKA_DOMAIN_EVENTS_TOPIC`, `KAFKA_NOTIFICATIONS_TOPIC`, `KAFKA_ENROLLMENTS_TOPIC` | `domain-events`, `notifications`, `enrollments` | Топіки Kafka для Web ЛР4, WebSocket-шлюзів ЛР5 і Spark Streaming ЛР5 |
+| `WS_TICKET_TTL_SECONDS` / `LOW_SEATS_THRESHOLD` | `30` / `5` | Строк дії одноразового WS-квитка `wst_...` і поріг сповіщення про залишок місць |
+| `WATERMARK_SECONDS` / `STREAM_KEY` / `STREAM_CHECKPOINT_DIR` | `60` / `default` / `/data/checkpoints/stream` | Параметри Spark Structured Streaming і збереження стану |
+| `SECOND_CHOICE_ENABLED` | `true` | Перемикач функціональності другого вибору (Web О6.1–О6.2) |
+| `ETCD_URL` / `LEASE_TTL_S` / `KEEPALIVE_INTERVAL_S` / `FENCING` | `http://etcd:2379` / `5` / `1.5` / `on` | Параметри виборів лідера в `etcd` та захисту застарілого покоління |
+| `COORDINATOR_SANDBOX_MODE` | `false` | Перемикання координатора на ізольований sandbox-стенд (лише для дослідів `О6.3`) |
+
+### 8.4 Межі гарантій і протоколи керованих відмов
+
+1. **`after_commit_before_response` (Web О2.3)**: `FaultInjector` завершує `app-a` (`exit 137`) після `COMMIT` до HTTP-відповіді; повтор із тим самим `Idempotency-Key` через `app-b` повертає збережений `201 Created`. Не охоплює втрату диска БД або зміну `Idempotency-Key`.
+2. **`publisher_before_send`, `after_external_before_commit`, `503` (Web О4.4)**: outbox забезпечує `at-least-once`, а `Idempotency-Key=operation_id` у `external-sim` + `processed_messages` виключають дублювання у відомості. Не охоплює неідемпотентні сторонні сервіси.
+3. **`after_effect_before_ack` та зупинка Ray-воркера (РПО О3.1, О3.4)**: `ray-worker-2` підтримує безперервність за зупинки `ray-worker`, а `dpc_applied_effects(request_id)` блокує подвійний запис після ретраю. Не охоплює втрату `ray-head` (SPOF без HA-GCS).
+4. **Зупинка `spark-worker-1` і `salting` (РПО О4.4–О4.5)**: Spark перераховує втрачені задачі (`ExecutorLostFailure -> diffs=0`). Не охоплює падіння самого `spark-master` або драйвера `spark-submit`.
+5. **`stream_after_db_commit_before_checkpoint` та `kill stream` (РПО О5.4)**: `ON CONFLICT (stream_key, discipline_id, window_start, window_end) DO UPDATE` зберігає точні лічильники після повторного програвання батчу зі стану `checkpoint`. Не охоплює ручне видалення каталогу `CHECKPOINT_DIR`.
+6. **Пауза лідера координатора перед записом (РПО О6.3)**: транзакція PostgreSQL блокує застаріле покоління `G1 < G2` (`409 stale_generation`). Не охоплює прямий SQL-запис поза сервісом `CoordinatorService`.
+
+### 8.5 Верифіковані досліди доопрацювання ЛР5–ЛР6 (етап виправлення недоліків)
+
+- **Web О5.3 — Конкурентна гонка тригера позицій (`016` проти `018`) і відновлення клієнта**:
+  - *До виправлення (`016`)*: у живому відтворенні на `dpc_c10` дві конкурентні вставки дубліката `dedup_key='race-dedup-a739ee3e'` пройшли перевірку існування до блокування лічильника (`TX1 -> position=1`, `TX2 -> INSERT 0 0`), підняли лічильник до `2`, і наступне унікальне сповіщення отримало `position=3` (пропуск `1 -> 3`).
+  - *Після міграції `018_fix_notification_position_concurrency.sql`*: блокування `user_notification_counters FOR UPDATE` береться **до** перевірки `operation_id`/`dedup_key` — підтверджено інтеграційним тестом `Web_O53_Migration018_ConcurrentDuplicates_Rollback_V1Insert_AndMultiUser_MaintainContiguousPositions` (конкурентні дублі, rollback, вставка стилю `v1` без `position`, багатокористувацькі транзакції без deadlock -> `0` пропусків).
+  - *Клієнтський рушій `client/modules/notifications.js` (`createNotificationEngine`)*: суворе монотонне просування курсора, буферизація пропусків при `503` (якщо `12` приходить раніше `11`, курсор лишається на `10`), необмежена курсорна пагінація (`> 1000` сповіщень), послідовна черга WS-кадрів і скидання стану при `logout`/зміні користувача -> `6/6` пройдених тестів `node --test tests/client/notifications.test.mjs`.
+- **Web О6.2 — Реальна обробка події `v1` новим воркером `v2`**:
+  - Модульно-інтеграційний тест `Web_O62_V1RegistrationRequestedFixture_ProcessedByWorkerNPlus1_WithSideEffectsAndIdempotency`: реальні рядки БД + конверт `docs/fixtures/v1-registration-requested.json` без полів `v2`, подвійне передавання в `KafkaRegistrationWorkerService.ProcessMessageAsync` -> `CallCount=1`, `operations.status='succeeded'`, `enrollment.status='confirmed'`, `decanate_roster=1`, `processed_messages=1`, `notifications` (`registration.succeeded`), `outbox_events` (`topic='notifications'`).
+  - Живий Kafka-прогін через брокер (`domain-events` -> `dpc-c10-kafka-worker` -> `external-sim`): перша подія пройшла `10%` імітовану відмову (`failed||held`, `registration.failed`), друга успішно підтвердила запис (`succeeded|dec-28242e0602|confirmed`, `decanate_roster=1`, `processed_messages=1`, `registration.succeeded` `position=1`).
+- **РПО О6.3 — Повноцінний дослід двох живих координаторів (`coordinator-a` та `coordinator-b`) і `etcd`**:
+  - Ідентичний протокол із `docker compose pause/unpause` у ізольованій пісочниці (`COORDINATOR_SANDBOX_MODE`, таблиця `unsafe_fencing_sandbox_intents`, без зміни бойових таблиць):
+    - **`FENCING=on`**: `coordinator-a` отримує реальне покоління `etcd` `gen=18` -> `pause` -> `coordinator-b` перехоплює `gen=20` і виконує призначення (`seats=1, available=0`) -> `coordinator-a` повертається з `gen=18` -> `assign_rejected` (`stale_generation`); `/v1/history/check?scope=unsafe_test` дає `ok=true`, робоча історія `ok=true`.
+    - **`FENCING=off`**: `coordinator-a` (`gen=22`) -> `pause` -> `coordinator-b` (`gen=24`, призначення `seats=1, available=0`) -> `coordinator-a` повертається з `gen=22` -> `assign_accepted` (`fencing_disabled_stale_generation_accepted`), баланс `seats_available="1,-1"`; `/v1/history/check?scope=unsafe_test` дає `ok=false` (`3` порушення: застаріле покоління `22 < 24`, повторний намір і порушення ємності `available=-1`), робоча історія лишається `ok=true`.
+- **РПО О5.3 — Вимірювання реальної настінної затримки фіналізації вікон (`t_tick_sent -> t_visible` у `/v1/panel`)**:
+
+| Режим `WATERMARK_SECONDS` | Вікон до `__tick__` | Вікон після `__tick__` | Сума лічильників | Прийнято пізніх | Відкинуто пізніх (%) | Настінна затримка після `__tick__` |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `30` с | `11` | `27` | `36` | `0 / 4` | `4 / 4` (`100%`) | `5.156` с |
+| `60` с | `4` | `29` | `54` | `3 / 4` | `1 / 4` (`25%`) | `6.923` с |
+
+- **РПО О6.1 — Заміри переходу ролі в `etcd` (`LEASE_TTL_S=5`, `KEEPALIVE_INTERVAL_S=1.5`, `tools/etcd_watch.py /roles/assigner --every 0.1`)**:
+
+| Повтор | Подія відмови | Перехід покоління | Захоплення ключа в `etcd` | Повний перехід до готовності на ресурсі |
+| :---: | :--- | :---: | :---: | :---: |
+| 1 | `pause coordinator-b` (сплив TTL) | `28 -> 30` | `5.179` с | `5.182` с |
+| 2 | `stop coordinator-a` (явний `lease revoke`) | `30 -> 32` | `0.438` с | `0.441` с |
+| 3 | `pause coordinator-b` (сплив TTL) | `32 -> 34` | `3.991` с | `3.993` с |

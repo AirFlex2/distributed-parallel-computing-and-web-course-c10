@@ -29,7 +29,8 @@ public static class AdminEndpoints
             GroupRepository groupRepo,
             EnrollmentRepository enrollmentRepo,
             EnrollmentRequestRepository requestRepo,
-            DecanateRepository decanateRepo) =>
+            DecanateRepository decanateRepo,
+            NotificationRepository notificationRepo) =>
         {
             if (!opts.AllowTestOverrides)
             {
@@ -88,11 +89,14 @@ public static class AdminEndpoints
             }
 
             await using (var conn = await connectionFactory.OpenConnectionAsync())
+            await using (var tx = await conn.BeginTransactionAsync(ctx.RequestAborted))
             {
-                await decanateRepo.ResetRosterAsync(conn);
-                await requestRepo.ResetRequestsAsync(conn);
-                await enrollmentRepo.ResetEnrollmentsAndStudentsAsync(conn);
-                await groupRepo.ResetGroupsAsync(conn);
+                await decanateRepo.ResetRosterAsync(conn, tx, ctx.RequestAborted);
+                await requestRepo.ResetRequestsAsync(conn, tx, ctx.RequestAborted);
+                await enrollmentRepo.ResetEnrollmentsAndStudentsAsync(conn, tx, ctx.RequestAborted);
+                await groupRepo.ResetGroupsAsync(conn, tx, ctx.RequestAborted);
+                await notificationRepo.ResetNotificationsAndCountersAsync(conn, tx, ctx.RequestAborted);
+                await tx.CommitAsync(ctx.RequestAborted);
             }
 
             metrics.ResetMetrics(0);

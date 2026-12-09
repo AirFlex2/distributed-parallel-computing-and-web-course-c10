@@ -311,6 +311,74 @@ public sealed class GroupRepository
             reader.GetBoolean(9));
     }
 
+    public async Task<DisciplineGroupEntity?> OpenGroupWithNotificationsAsync(
+        string groupId,
+        NotificationRepository notificationRepo,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _connectionFactory.OpenConnectionAsync(cancellationToken);
+        await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+
+        DisciplineGroupEntity? group;
+        await using (var cmd = new NpgsqlCommand(@"
+            UPDATE discipline_group
+            SET closed = FALSE
+            WHERE id = @id
+            RETURNING id, discipline_id, group_code, seats, available, opens_at, closes_at, university_tz, closed, dpc_sandbox_enabled;", conn, tx))
+        {
+            cmd.Parameters.AddWithValue("id", groupId);
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                await tx.RollbackAsync(cancellationToken);
+                return null;
+            }
+
+            group = new DisciplineGroupEntity(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetInt32(3),
+                Math.Max(0, reader.GetInt32(4)),
+                reader.GetFieldValue<DateTimeOffset>(5),
+                reader.GetFieldValue<DateTimeOffset>(6),
+                reader.GetString(7),
+                reader.GetBoolean(8),
+                0.0m,
+                reader.GetBoolean(9));
+        }
+
+        DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+        var watchers = await notificationRepo.GetGroupWatcherUserIdsAsync(groupId, excludeUserId: null, conn, tx, cancellationToken);
+        Guid openBatchId = Guid.NewGuid();
+        foreach (string userId in watchers)
+        {
+            await notificationRepo.InsertNotificationWithOutboxAsync(
+                userId,
+                null,
+                null,
+                null,
+                "group.enrollment_opened",
+                $"Запис на групу {groupId} відкрито",
+                $"Запис відкрито для групи {groupId} (вільно {group.Available} з {group.Seats} місць).",
+                new
+                {
+                    group_id = group.Id,
+                    discipline_id = group.DisciplineId,
+                    available = group.Available,
+                    seats = group.Seats
+                },
+                nowUtc,
+                conn,
+                tx,
+                cancellationToken,
+                dedupKey: $"opened:{groupId}:{openBatchId:D}:{userId}");
+        }
+
+        await tx.CommitAsync(cancellationToken);
+        return group;
+    }
+
     public async Task<GroupSeatsResponseDto?> GetGroupSeatsByIdAsync(
         string groupId,
         CancellationToken cancellationToken = default)
@@ -375,10 +443,11 @@ public sealed class GroupRepository
 
     public async Task ResetGroupsAsync(
         NpgsqlConnection conn,
+        NpgsqlTransaction? tx = null,
         CancellationToken cancellationToken = default)
     {
         await using var cmd = new NpgsqlCommand(@"
-            UPDATE discipline_group SET available = seats, closed = FALSE;", conn);
+            UPDATE discipline_group SET available = seats, closed = FALSE;", conn, tx);
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 }

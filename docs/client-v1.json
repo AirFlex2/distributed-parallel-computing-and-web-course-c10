@@ -1,0 +1,63 @@
+{
+  "client_version": "1.0-lr4",
+  "description": "Збережені запити клієнта версії v1 (ЛР1–ЛР4) до впровадження другого вибору ЛР6 для перевірки сумісності N -> N+1 (О6.2).",
+  "steps": [
+    {
+      "name": "disciplines",
+      "method": "GET",
+      "path": "/v1/disciplines?limit=5",
+      "status": 200,
+      "fields": ["items", "next_cursor"]
+    },
+    {
+      "name": "list",
+      "method": "GET",
+      "path": "/v1/enrollments?limit=5",
+      "status": 200,
+      "fields": ["items", "next_cursor", "student_id", "active_count", "active_ects"]
+    },
+    {
+      "name": "create",
+      "method": "POST",
+      "path": "/v1/enrollments",
+      "body": { "group_id": "DISC-SEC-03" },
+      "idempotent": true,
+      "status": 201,
+      "save": "enrollment",
+      "fields": ["id", "student_id", "group_id", "discipline_id", "ects", "status", "version", "created_at", "expires_at"]
+    },
+    {
+      "name": "repeat",
+      "method": "POST",
+      "path": "/v1/enrollments",
+      "body": { "group_id": "DISC-SEC-03" },
+      "same_key_as": "create",
+      "status": 201,
+      "same_id_as": "enrollment"
+    },
+    {
+      "name": "read",
+      "method": "GET",
+      "path": "/v1/enrollments/{enrollment}",
+      "status": 200,
+      "fields": ["id", "status", "version", "group_id"]
+    },
+    {
+      "name": "patch",
+      "method": "PATCH",
+      "path": "/v1/enrollments/{enrollment}",
+      "body": { "group_id": "DISC-SEC-04" },
+      "if_match_from": "read",
+      "status": 200,
+      "fields": ["id", "group_id", "version", "status"]
+    },
+    {
+      "name": "cancel",
+      "method": "POST",
+      "path": "/v1/enrollments/{enrollment}/cancel",
+      "body": { "reason": "v1 compat replay" },
+      "status": 200,
+      "fields": ["id", "status", "version"]
+    }
+  ]
+}

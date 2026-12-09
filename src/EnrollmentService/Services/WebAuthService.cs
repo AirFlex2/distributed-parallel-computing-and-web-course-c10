@@ -14,15 +14,18 @@ public sealed class WebAuthService
     private readonly AuthRepository _authRepo;
     private readonly EnrollmentRepository _enrollmentRepo;
     private readonly ServiceOptions _options;
+    private readonly OutboxRepository _outboxRepo;
 
     public WebAuthService(
         AuthRepository authRepo,
         EnrollmentRepository enrollmentRepo,
-        ServiceOptions options)
+        ServiceOptions options,
+        OutboxRepository? outboxRepo = null)
     {
         _authRepo = authRepo;
         _enrollmentRepo = enrollmentRepo;
         _options = options;
+        _outboxRepo = outboxRepo ?? new OutboxRepository();
     }
 
     public static (string HashBase64, string SaltBase64) HashPassword(string password)
@@ -186,7 +189,11 @@ public sealed class WebAuthService
 
     public async Task<bool> LogoutAsync(AuthenticatedWebUser user, CancellationToken cancellationToken = default)
     {
-        bool revoked = await _authRepo.RevokeTokenAsync(user.TokenHash, cancellationToken);
+        bool revoked = await _authRepo.RevokeTokenWithOutboxAsync(
+            user.TokenHash,
+            user.UserId,
+            _outboxRepo,
+            cancellationToken);
         StructuredJsonLogger.LogEvent(_options.InstanceId, "auth.logout", new Dictionary<string, object?>
         {
             ["user_id"] = user.UserId,

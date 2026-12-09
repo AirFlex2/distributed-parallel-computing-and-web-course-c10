@@ -97,6 +97,7 @@ public static class HttpPayloadHelper
 
             if (typeof(T) == typeof(CreateWebEnrollmentDto) || typeof(T) == typeof(PatchWebEnrollmentDto))
             {
+                bool isCreateDto = typeof(T) == typeof(CreateWebEnrollmentDto);
                 foreach (var prop in doc.RootElement.EnumerateObject())
                 {
                     if (string.Equals(prop.Name, "student_id", StringComparison.OrdinalIgnoreCase) ||
@@ -112,6 +113,38 @@ public static class HttpPayloadHelper
                     else if (string.Equals(prop.Name, "group_id", StringComparison.OrdinalIgnoreCase))
                     {
                         if (prop.Value.ValueKind != JsonValueKind.String)
+                        {
+                            invalidTypeFieldName ??= prop.Name;
+                        }
+                    }
+                    else if (isCreateDto && string.Equals(prop.Name, "second_choice_group_id", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (prop.Value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+                        {
+                            invalidTypeFieldName ??= prop.Name;
+                        }
+                    }
+                    else
+                    {
+                        unknownFieldName ??= prop.Name;
+                    }
+                }
+            }
+            else if (typeof(T) == typeof(CreateSecondChoiceRequestDto))
+            {
+                foreach (var prop in doc.RootElement.EnumerateObject())
+                {
+                    if (string.Equals(prop.Name, "primary_group_id", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(prop.Name, "second_choice_group_id", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.String)
+                        {
+                            invalidTypeFieldName ??= prop.Name;
+                        }
+                    }
+                    else if (string.Equals(prop.Name, "primary_enrollment_id", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (prop.Value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
                         {
                             invalidTypeFieldName ??= prop.Name;
                         }

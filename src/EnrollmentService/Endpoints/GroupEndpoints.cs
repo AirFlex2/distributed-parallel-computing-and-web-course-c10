@@ -71,6 +71,99 @@ public static class GroupEndpoints
             return Results.Ok(groupDto);
         });
 
+        // Відкриття запису на групу персоналом деканату (Web ЛР5 О5.2: подія "запис відкрито" підписникам)
+        app.MapPost("/v1/groups/{id}/open", async (
+            string id,
+            HttpContext ctx,
+            GroupRepository groupRepo,
+            NotificationRepository notificationRepo,
+            ServiceOptions opts) =>
+        {
+            if (!RequestIdentity.TryRequireStaffRole(ctx, opts, out _, out var roleProblem))
+            {
+                return roleProblem!;
+            }
+
+            if (string.IsNullOrWhiteSpace(id) || id.Contains('\0'))
+            {
+                return ProblemDetailsMapper.CreateProblemResult(
+                    ctx, opts,
+                    StatusCodes.Status404NotFound,
+                    "Групу дисципліни не знайдено",
+                    $"Група з ідентифікатором '{id}' не існує.",
+                    "group_not_found");
+            }
+
+            var group = await groupRepo.OpenGroupWithNotificationsAsync(id, notificationRepo, ctx.RequestAborted);
+            if (group == null)
+            {
+                return ProblemDetailsMapper.CreateProblemResult(
+                    ctx, opts,
+                    StatusCodes.Status404NotFound,
+                    "Групу дисципліни не знайдено",
+                    $"Група з ідентифікатором '{id}' не існує.",
+                    "group_not_found");
+            }
+
+            bool windowActive = EnrollmentDomainRules.IsWithinEnrollmentWindow(DateTimeOffset.UtcNow, group.OpensAt, group.ClosesAt);
+            return Results.Ok(new WebDisciplineGroupDto(
+                group.Id,
+                group.DisciplineId,
+                group.GroupCode,
+                group.Seats,
+                group.Available,
+                group.OpensAt,
+                group.ClosesAt,
+                EnrollmentDomainRules.FormatInUniversityTimeZone(group.OpensAt, group.UniversityTz),
+                EnrollmentDomainRules.FormatInUniversityTimeZone(group.ClosesAt, group.UniversityTz),
+                group.UniversityTz,
+                group.Closed,
+                windowActive));
+        });
+
+        // Підписка/відписка авторизованого користувача на сповіщення щодо відкриття чи залишку місць у групі (Web О5.2)
+        app.MapPost("/v1/groups/{id}/watch", async (
+            string id,
+            HttpContext ctx,
+            GroupRepository groupRepo,
+            NotificationRepository notificationRepo,
+            ServiceOptions opts) =>
+        {
+            if (!RequestIdentity.TryRequireAuthenticatedUser(ctx, opts, out var webUser, out var authProblem))
+            {
+                return authProblem!;
+            }
+
+            var group = await groupRepo.GetGroupByIdAsync(id, ctx.RequestAborted);
+            if (group == null)
+            {
+                return ProblemDetailsMapper.CreateProblemResult(
+                    ctx, opts,
+                    StatusCodes.Status404NotFound,
+                    "Групу дисципліни не знайдено",
+                    $"Група з ідентифікатором '{id}' не існує.",
+                    "group_not_found");
+            }
+
+            await notificationRepo.SubscribeToGroupAsync(webUser!.UserId, id, ctx.RequestAborted);
+            return Results.Ok(new { watching = true, group_id = id, user_id = webUser.UserId });
+        });
+
+        app.MapDelete("/v1/groups/{id}/watch", async (
+            string id,
+            HttpContext ctx,
+            NotificationRepository notificationRepo,
+            ServiceOptions opts) =>
+        {
+            if (!RequestIdentity.TryRequireAuthenticatedUser(ctx, opts, out var webUser, out var authProblem))
+            {
+                return authProblem!;
+            }
+
+            await notificationRepo.UnsubscribeFromGroupAsync(webUser!.UserId, id, ctx.RequestAborted);
+            return Results.Ok(new { watching = false, group_id = id, user_id = webUser.UserId });
+        });
+
         // Читає стан групи через SQL-представлення VIEW group_seats поверх discipline_group та decanate_roster (§1.10)
         app.MapGet("/v1/group-seats/{id}", async (
             string id,
