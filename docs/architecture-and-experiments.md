@@ -290,10 +290,10 @@ sequenceDiagram
 ### 7.3 Контури Web ЛР6 (О6.1–О6.4) та РПО ЛР6 (О6.1–О6.3)
 
 - **Міграція та сумісність (`017_lr6_second_choice_and_coordinator.sql`, `docs/client-v1.json`)**:
-  - Попередня версія `c10-enrollment:v1-lr4` пройшла повний 7-кроковий повтор `docs/client-v1.json` поверх БД з міграціями `016–017` (`[200, 200, 201, 201, 200, 200, 200]`), включно зі зворотним відкатом `v2 -> v1-lr4` без втрати `second_choice_intents` (`2 -> 2` рядки).
+  - Попередня версія `c10-enrollment:v1-lr4` (коміт `4312906de6584996d8390f104a46f511310c5ffb`) пройшла повний 7-кроковий повтор `docs/client-v1.json` поверх БД з міграціями `016–017` (`[200, 200, 201, 201, 200, 200, 200]`), включно зі зворотним відкатом `v2 -> v1-lr4` без втрати `second_choice_intents` (`2 -> 2` рядки).
   - Прапорець `SECOND_CHOICE_ENABLED`: при `false` `POST /v1/second-choices` повертає `409 second_choice_disabled`; при `true` первинне бронювання з `second_choice_group_id` не зменшує `available` у другій групі (`DISC-LR6-SEC-OPEN`), а після підтвердження першого вибору намір переходить `standby_primary_held -> skipped_primary_obtained`.
-- **Поступове оновлення під навантаженням (`tools/rolling-update.ps1 -SkipBuild app-a app-b`)**:
-  - Живе оновлення `v1-lr4 -> v2` через почергове виведення з Nginx upstream, перевірку `GET /ready == 200` на `:8001`/`:8002` та повернення в пул під 4-потоковим змішаним HTTP-навантаженням (`GET` + `POST`/`cancel`): **`2 215` запитів, `2 215` успіхів (`2xx`), `0` 4xx, `0` 5xx/мережевих збоїв -> `technical_error_rate = 0%`** (поріг $\le 0.5\%$).
+- **Поступове оновлення під навантаженням (`pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_rolling_update.ps1`)**:
+  - Живе оновлення `app-a -> app-b` через `tools/rolling-update.ps1 -SkipBuild app-a app-b` (почергове виведення з Nginx upstream, перевірка `GET /ready == 200` на `:8001`/`:8002` і повернення в пул) під 4-потоковим змішаним HTTP-навантаженням (`GET /v1/disciplines`, `GET /v1/me`, `POST`/`cancel /v1/enrollments`): фактична тривалість **`12.159` с**, **`4 192` запитів, `4 192` успіхів (`2xx`), `0` `4xx`, `0` `5xx`, `0` мережевих збоїв -> `technical_error_rate = 0%`** (поріг $\le 0.5\%$).
   - При оновленні `gateway-a` відкритий WebSocket отримав `CLOSE|1012|Gateway gateway-a restarting` і перепідключився після відновлення шлюзу (`GET /ready == 200` на `:8091`).
 - **Координатор `etcd` і fencing поколінням (`G1=10` vs `G2=12`)**:
   - `tools/etcd_watch.py` (`LEASE_TTL_S=5`, `KEEPALIVE_INTERVAL_S=1.5`) зафіксував двократний перехід ролі `coordinator-a (rev=2) -> coordinator-b (rev=4) -> coordinator-a (rev=6)`; пауза `etcd` спричинила `503` на `GET /v1/coordinator`, відновлення повернуло `200`.
@@ -397,3 +397,25 @@ flowchart LR
 | 1 | `pause coordinator-b` (сплив TTL) | `28 -> 30` | `5.179` с | `5.182` с |
 | 2 | `stop coordinator-a` (явний `lease revoke`) | `30 -> 32` | `0.438` с | `0.441` с |
 | 3 | `pause coordinator-b` (сплив TTL) | `32 -> 34` | `3.991` с | `3.993` с |
+
+---
+
+## 9. Матриця трасування вимог (пункт методички -> реалізація -> перевірка)
+
+| Пункти методички | Основні файли реалізації | Команда перевірки |
+| :--- | :--- | :--- |
+| **Web О1.1–О1.7, Д1.1–Д1.5** (HTTP CRUD, клієнт, кеш/ETag, фільтри, деградації) | `src/EnrollmentService/Endpoints/EnrollmentEndpoints.cs`, `GroupEndpoints.cs`, `client/`, `nginx.conf` | `pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_all.ps1` (`WebLab1To3.ps1`) |
+| **Web О2.1–О2.4** (транзакція БД, `FOR UPDATE`, `Idempotency-Key`, відмова `app-a`) | `src/EnrollmentService/Services/Enrollment/`, `Repositories/WebIdempotencyRepository.cs`, `nginx.conf` | `scripts/verify_all.ps1` (`WebLab1To3.ps1`), `dotnet test tests/EnrollmentService.Tests/EnrollmentService.Tests.csproj` |
+| **Web О3.1–О3.4** (`wbt_` сесії, RBAC, CORS, безпека) | `src/EnrollmentService/Endpoints/AuthEndpoints.cs`, `Repositories/`, `migrations/` | `scripts/verify_all.ps1` (`WebLab1To3.ps1`), `dotnet test` |
+| **Web О4.1–О4.5** (outbox, Kafka `domain-events`, `external-sim`, DLQ/ретраї) | `src/EnrollmentService/Endpoints/OperationEndpoints.cs`, `Services/Registration/`, `external-sim/` | `scripts/verify_all.ps1` (`WebLab4.ps1`, або з `$env:SIM_REJECT_SHARE = "0"` для `checks.yaml`), `dotnet test` |
+| **Web О5.1–О5.4** (`POST /v1/ws-tickets`, `gateway-a/b`, курсор сповіщень, `018`, failover) | `src/EnrollmentService/Endpoints/GatewayWebSocketEndpoints.cs`, `NotificationEndpoints.cs`, `client/modules/notifications.js`, `migrations/018_fix_notification_position_concurrency.sql` | `scripts/verify_all.ps1` (`WebLab5To6.ps1`), `node --test tests/client/notifications.test.mjs`, `dotnet test` |
+| **Web О6.1–О6.3** (сумісність `v1/v2`, `/v1/second-choices`, `/ready`) | `src/EnrollmentService/Endpoints/SecondChoiceEndpoints.cs`, `DiagnosticsEndpoints.cs`, `docs/client-v1.json`, `docs/fixtures/v1-registration-requested.json` | `scripts/verify_all.ps1` (`WebLab5To6.ps1`), `dotnet test` |
+| **Web О6.4** (zero-downtime rolling update `app-a/app-b` під навантаженням) | `tools/rolling-update.ps1`, `nginx.conf`, `configs/nginx/` | `pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_rolling_update.ps1` |
+| **РПО О1.1–О1.5, Д1.1–Д1.4** (`202` + `Location` + `state/status`, черга, пул `WORKERS=3`, SAFE/UNSAFE, `/metrics`, `SIGTERM`) | `src/EnrollmentService/Endpoints/EnrollmentRequestEndpoints.cs`, `DiagnosticsEndpoints.cs`, `nginx.conf`, `compose.yaml` | `scripts/verify_all.ps1` (`DpcLab1.ps1`), `scripts/measure_metrics_500.ps1` |
+| **РПО О2.1–О2.4** (`POST /v1/compute`, процеси ОС, похибка, профілювання) | `src/EnrollmentService/Endpoints/ComputeEndpoints.cs`, `Services/Compute/` | `scripts/verify_all.ps1` (`DpcLab2To4.ps1`), `scripts/measure_compute.ps1` |
+| **РПО О3.1–О3.4** (`Ray` 2 воркери, `dpc_applied_effects`, `after_effect_before_ack`) | `src/EnrollmentService/Endpoints/InternalReceiverEndpoints.cs`, `ray_worker/`, `compose.yaml` | `scripts/verify_all.ps1` (`DpcLab2To4.ps1`) |
+| **РПО О4.1–О4.5** (пакетний Spark, поріг $N$, `salting`, відмова `spark-worker-1`) | `src/EnrollmentService/Endpoints/ReportEndpoints.cs`, `spark/runner.py`, `spark/jobs/` | `scripts/verify_all.ps1` (`DpcLab2To4.ps1`) |
+| **РПО О5.1–О5.5** (Kafka `enrollments`, Spark Streaming, sliding window, `WATERMARK_SECONDS`, checkpoint) | `src/EnrollmentService/Endpoints/PanelEndpoints.cs`, `spark/jobs/`, `tools/generate_enrollment_events.py`, `configs/kafka/` | `scripts/verify_all.ps1` (`DpcLab5.ps1`) |
+| **РПО О6.1–О6.2** (`etcd` вибори лідера, перехід ролі, 2-й вибір, `GET /v1/coordinator`) | `coordinator/main.py`, `coordinator/etcd.py`, `src/EnrollmentService/Endpoints/CoordinatorEndpoints.cs`, `Services/Coordination/`, `tools/etcd_watch.py` | `scripts/verify_all.ps1` (`DpcLab6.ps1`) |
+| **РПО О6.3** (два координатори `FENCING=on/off`, `stale_generation`, `/v1/history/check`) | `coordinator/main.py`, `src/EnrollmentService/Services/Coordination/`, `scripts/verify_fencing.ps1` | `pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_fencing.ps1` або `scripts/verify_all.ps1 -IncludeLab6Disruptive` |
+| **Скрізний сценарій Web + РПО** (спільні місця Web і РПО без дрейфу, OpenAPI lint) | `src/EnrollmentService/Endpoints/`, `openapi.yaml`, `checks.yaml` | `scripts/verify_all.ps1` (`JointScenario.ps1`), `npx --yes @stoplight/spectral-cli lint openapi.yaml --fail-severity=warn` |

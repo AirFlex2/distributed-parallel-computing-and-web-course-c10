@@ -1,4 +1,18 @@
-﻿function New-VerificationContext {
+﻿function Resolve-PythonCommand {
+    foreach ($candidate in @("python3", "python", "py")) {
+        $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+        if ($null -eq $cmd) { continue }
+        try {
+            $verOut = & $candidate --version 2>$null
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($verOut)) {
+                return $candidate
+            }
+        } catch { }
+    }
+    throw "Не знайдено жодного робочого інтерпретатора Python (python3 / python / py) в PATH."
+}
+
+function New-VerificationContext {
     param(
         [Parameter(Mandatory = $true)][string]$BaseUrl,
         [string]$DpcBaseUrl = "http://localhost:8000",
@@ -17,6 +31,7 @@
         Token                = $Token
         RepoRoot             = $RepoRoot
         DockerExe            = $DockerExe
+        PythonExe            = (Resolve-PythonCommand)
         HttpClient           = $httpClient
         Headers              = @{
             "Content-Type"  = "application/json"

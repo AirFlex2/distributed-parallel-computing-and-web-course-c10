@@ -6,7 +6,8 @@
 
 param(
     [string]$BaseUrl = "http://localhost:8080",
-    [string]$Token = "secret-c10-token-2026"
+    [string]$Token = "secret-c10-token-2026",
+    [switch]$IncludeLab6Disruptive
 )
 
 $ErrorActionPreference = "Stop"
@@ -81,6 +82,12 @@ try {
     Invoke-WebLab5To6Checks $Ctx
     Invoke-DpcLab5Checks $Ctx
     Invoke-DpcLab6Checks $Ctx
+    if ($IncludeLab6Disruptive) {
+        & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "scripts/verify_rolling_update.ps1") -BaseUrl $Ctx.BaseUrl
+        if ($LASTEXITCODE -ne 0) { Write-Fail $Ctx "Помилка перевірки Web О6.4 (scripts/verify_rolling_update.ps1)" }
+        & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "scripts/verify_fencing.ps1") -DpcBaseUrl $Ctx.DpcBaseUrl -Token $Ctx.Token
+        if ($LASTEXITCODE -ne 0) { Write-Fail $Ctx "Помилка перевірки РПО О6.3 (scripts/verify_fencing.ps1)" }
+    }
 } finally {
     $Ctx.HttpClient.Dispose()
     Pop-Location

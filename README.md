@@ -69,11 +69,21 @@ node client/serve.mjs
 | Вставка сповіщень `v1` (без `position`) поверх тригера `018` | Сумісний | **Так** | Тригер `fn_assign_notification_position()` безпечно призначає послідовні `position` без пропусків |
 
 ```powershell
+# Побудова базового образу v1-lr4 з точного коміту до ЛР5–ЛР6 (без зміни робочого дерева):
+git worktree add ../c10-v1-lr4 4312906de6584996d8390f104a46f511310c5ffb
+docker build -t c10-enrollment:v1-lr4 -f ../c10-v1-lr4/Dockerfile ../c10-v1-lr4
+git worktree remove ../c10-v1-lr4
+
 # Безпечний відкат застосунку без втрати таблиць second_choice_intents і даних БД:
 # 1) Негайне вимкнення функції другого вибору прапорцем:
-SECOND_CHOICE_ENABLED=false docker compose up -d --no-deps app-a app-b
+$env:SECOND_CHOICE_ENABLED = "false"
+docker compose up -d --no-deps app-a app-b
+Remove-Item Env:SECOND_CHOICE_ENABLED -ErrorAction SilentlyContinue
+
 # 2) Або почергове повернення попередніх образів v1-lr4 поверх розширеної схеми 016–018:
-APP_TAG=v1-lr4 pwsh tools/rolling-update.ps1 -SkipBuild app-a app-b
+$env:APP_TAG = "v1-lr4"
+pwsh -NoProfile -ExecutionPolicy Bypass -File tools/rolling-update.ps1 -SkipBuild app-a app-b
+Remove-Item Env:APP_TAG -ErrorAction SilentlyContinue
 ```
 
 ---
@@ -88,6 +98,19 @@ node --test tests/client/notifications.test.mjs
 
 # Повна модульна верифікація ЛР1–ЛР6 (недеструктивна щодо основного потоку Spark)
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_all.ps1
+
+# Окремі деструктивні перевірки Web О6.4 (відтворено за 12.159 с, 4 192/4 192, помилок 0%) та РПО О6.3:
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_rolling_update.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_fencing.ps1
+# Або запуск verify_all разом із деструктивними тестами ЛР6:
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_all.ps1 -IncludeLab6Disruptive
+
+# Запуск скрізного автотесту викладача за checks.yaml (тимчасово SIM_REJECT_SHARE=0, зберігаючи 10% за замовчуванням):
+$env:SIM_REJECT_SHARE = "0"
+docker compose up -d --no-deps external-sim
+# ... виконати перевірку за checks.yaml, після чого повернути штатні 10% імітованих відмов (0.10):
+Remove-Item Env:SIM_REJECT_SHARE -ErrorAction SilentlyContinue
+docker compose up -d --no-deps external-sim
 ```
 
 ---
@@ -95,6 +118,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_all.ps1
 ## 6. Документація та контракти
 
 - Технічний додаток (діаграми, змінні, межі відмов і таблиці дослідів ЛР1–ЛР6): [docs/architecture-and-experiments.md](docs/architecture-and-experiments.md)
+- Компактна матриця трасування (`пункт методички -> файл реалізації -> команда перевірки`): [docs/architecture-and-experiments.md (розділ 9)](docs/architecture-and-experiments.md#9-матриця-трасування-вимог-пункт-методички---реалізація---перевірка)
 - Контракт OpenAPI 3.1: [openapi.yaml](openapi.yaml)
 - Автоматизована конфігурація перевірок: [checks.yaml](checks.yaml)
 - Зразок конфігурації середовища: [.env.example](.env.example)

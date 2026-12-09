@@ -51,14 +51,15 @@
         }
 
         # Генеруємо контрольні 20 вікон + вставляємо дублікат перших 4 предметних подій ДО __tick__ для О5.1
+        $pythonExe = $Ctx.PythonExe
         $ctrlStartIso = (Get-Date).ToUniversalTime().AddMinutes(-8).ToString("yyyy-MM-ddTHH:mm:00+00:00")
-        & py tools/generate_enrollment_events.py --scenario control --start $ctrlStartIso --out $tmpCtrlJsonl | Out-Null
+        & $pythonExe tools/generate_enrollment_events.py --scenario control --start $ctrlStartIso --out $tmpCtrlJsonl | Out-Null
         $lines = Get-Content -Path $tmpCtrlJsonl -Encoding UTF8
         $domainLines = @($lines | Where-Object { $_ -notmatch '__tick__' })
         $tickLines = @($lines | Where-Object { $_ -match '__tick__' })
         $dupDomainLines = @($domainLines | Select-Object -First 4)
         ($domainLines + $dupDomainLines + $tickLines) | Set-Content -Path $tmpCtrlJsonl -Encoding UTF8
-        & py tools/jsonl_to_kafka.py $tmpCtrlJsonl $isoTopic | Out-Null
+        & $pythonExe tools/jsonl_to_kafka.py $tmpCtrlJsonl $isoTopic | Out-Null
 
         # О5.4: Встановлюємо ізольований прапорець stream_after_db_commit_before_checkpoint (тільки для ізольованої перевірки)
         $isoFaultFlag = Join-Path $isoFaultHostDir "stream_after_db_commit_before_checkpoint"
@@ -101,7 +102,7 @@
         }
 
         # О5.3: Перевірка watermark 30с проти 60с на сценарії late (3-фазна подача)
-        & py tools/generate_enrollment_events.py --scenario late --start $ctrlStartIso --out $tmpLateJsonl | Out-Null
+        & $pythonExe tools/generate_enrollment_events.py --scenario late --start $ctrlStartIso --out $tmpLateJsonl | Out-Null
         $lateLines = Get-Content -Path $tmpLateJsonl -Encoding UTF8 | Where-Object { ![string]::IsNullOrWhiteSpace($_) }
         $onTimePayload = ($lateLines[0..5] -join "`n") + "`n"
         $latePayload   = ($lateLines[6..9] -join "`n") + "`n"
