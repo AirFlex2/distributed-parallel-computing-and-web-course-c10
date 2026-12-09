@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using EnrollmentService.Http;
@@ -24,13 +25,49 @@ public static class CoordinatorEndpoints
         // РПО ЛР6 (О6.2–О6.3): Транзакційно впорядкована історія реєстрацій поколінь та розподілів
         app.MapGet("/v1/history", async (
             HttpContext ctx,
-            CoordinatorRepository repo) =>
+            CoordinatorRepository repo,
+            ServiceOptions opts) =>
         {
-            bool includeTest = bool.TryParse(ctx.Request.Query["include_isolated_test"].FirstOrDefault(), out var inc) && inc;
-            int limit = 100;
-            if (int.TryParse(ctx.Request.Query["limit"].FirstOrDefault(), out int l) && l >= 1 && l <= 500)
+            bool includeTest = false;
+            if (ctx.Request.Query.TryGetValue("include_isolated_test", out var incVals))
             {
-                limit = l;
+                string? rawInc = incVals.Count == 1 ? incVals[0] : null;
+                if (incVals.Count != 1 ||
+                    string.IsNullOrEmpty(rawInc) ||
+                    rawInc.Contains('\0') ||
+                    rawInc.Any(char.IsWhiteSpace) ||
+                    !bool.TryParse(rawInc, out bool parsedInc))
+                {
+                    return ProblemDetailsMapper.CreateProblemResult(
+                        ctx, opts,
+                        StatusCodes.Status400BadRequest,
+                        "Некоректний параметр include_isolated_test",
+                        "Параметр 'include_isolated_test' має бути логічним значенням (true або false).",
+                        "invalid_include_isolated_test");
+                }
+                includeTest = parsedInc;
+            }
+
+            int limit = 100;
+            if (ctx.Request.Query.TryGetValue("limit", out var limitVals))
+            {
+                string? rawLimit = limitVals.Count == 1 ? limitVals[0] : null;
+                if (limitVals.Count != 1 ||
+                    string.IsNullOrWhiteSpace(rawLimit) ||
+                    rawLimit.Contains('\0') ||
+                    rawLimit.Any(char.IsWhiteSpace) ||
+                    !int.TryParse(rawLimit, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedLimit) ||
+                    parsedLimit < 1 ||
+                    parsedLimit > 500)
+                {
+                    return ProblemDetailsMapper.CreateProblemResult(
+                        ctx, opts,
+                        StatusCodes.Status400BadRequest,
+                        "Некоректний параметр limit",
+                        "Параметр 'limit' має бути цілим числом у діапазоні від 1 до 500.",
+                        "invalid_limit");
+                }
+                limit = parsedLimit;
             }
 
             var items = await repo.GetHistoryAsync(includeTest, limit, ctx.RequestAborted);
@@ -61,9 +98,27 @@ public static class CoordinatorEndpoints
         // РПО ЛР6 (О6.3): Автоматизована перевірка інваріантів історії та місць
         app.MapGet("/v1/history/check", async (
             HttpContext ctx,
-            CoordinatorService coordService) =>
+            CoordinatorService coordService,
+            ServiceOptions opts) =>
         {
-            string scope = ctx.Request.Query["scope"].FirstOrDefault() ?? "production";
+            string scope = "production";
+            if (ctx.Request.Query.TryGetValue("scope", out var scopeVals))
+            {
+                string? rawScope = scopeVals.Count == 1 ? scopeVals[0] : null;
+                if (scopeVals.Count != 1 ||
+                    (!string.Equals(rawScope, "production", StringComparison.Ordinal) &&
+                     !string.Equals(rawScope, "unsafe_test", StringComparison.Ordinal)))
+                {
+                    return ProblemDetailsMapper.CreateProblemResult(
+                        ctx, opts,
+                        StatusCodes.Status400BadRequest,
+                        "Некоректний параметр scope",
+                        "Параметр 'scope' має приймати значення 'production' або 'unsafe_test'.",
+                        "invalid_scope");
+                }
+                scope = rawScope!;
+            }
+
             var report = await coordService.CheckHistoryInvariantsAsync(scope, ctx.RequestAborted);
             return Results.Ok(report);
         });

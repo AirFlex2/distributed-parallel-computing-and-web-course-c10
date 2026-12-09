@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Text.Json;
 using EnrollmentService.Services;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Xunit;
@@ -95,5 +96,31 @@ public sealed class DpcLab5StreamingTests : IClassFixture<WebApplicationFactory<
         Assert.Equal(HttpStatusCode.OK, panelResp.StatusCode);
         string body = await panelResp.Content.ReadAsStringAsync();
         Assert.Contains("\"windows\"", body, StringComparison.Ordinal);
+
+        using var batchDefault = await dpc.GetAsync("/v1/panel/batch");
+        Assert.Equal(HttpStatusCode.OK, batchDefault.StatusCode);
+
+        using var validWm = await dpc.GetAsync("/v1/panel/batch?watermark_seconds=0");
+        Assert.Equal(HttpStatusCode.OK, validWm.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("/v1/panel?stream_key=%00", "invalid_stream_key")]
+    [InlineData("/v1/panel/batch?watermark_seconds=-1", "invalid_watermark_seconds")]
+    [InlineData("/v1/panel/batch?watermark_seconds=abc", "invalid_watermark_seconds")]
+    [InlineData("/v1/panel/batch?topic=%00", "invalid_topic")]
+    [InlineData("/v1/panel/batch?topic=bad%20topic", "invalid_topic")]
+    public async Task Dpc_O11_PanelEndpoints_InvalidQueryParameters_Return400ProblemDetails(string url, string expectedErrorCode)
+    {
+        using var dpc = _factory.CreateClient();
+        dpc.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", TestEnvironment.ApiAuthToken);
+
+        using var resp = await dpc.GetAsync(url);
+        Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+        Assert.Equal("application/problem+json", resp.Content.Headers.ContentType?.MediaType);
+
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        Assert.Equal(400, doc.RootElement.GetProperty("status").GetInt32());
+        Assert.Equal(expectedErrorCode, doc.RootElement.GetProperty("error_code").GetString());
     }
 }

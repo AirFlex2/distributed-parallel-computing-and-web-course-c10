@@ -78,6 +78,7 @@ dpc:
   services:
     api: app-a
     postgres: postgres
+    kafka: broker
     ray-head: ray-head
     ray-worker: ray-worker
     spark-worker-1: spark-worker-1

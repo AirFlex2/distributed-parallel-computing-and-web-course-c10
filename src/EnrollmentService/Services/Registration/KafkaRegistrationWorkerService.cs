@@ -62,9 +62,6 @@ public sealed class KafkaRegistrationWorkerService
             MaxPollIntervalMs = 300000
         };
 
-        using var consumer = new ConsumerBuilder<string, string>(consumerConfig).Build();
-        consumer.Subscribe(_options.KafkaDomainEventsTopic);
-
         StructuredJsonLogger.LogEvent(_options.InstanceId, "kafka_worker_started", new Dictionary<string, object?>
         {
             ["bootstrap_servers"] = _options.KafkaBootstrapServers,
@@ -73,61 +70,102 @@ public sealed class KafkaRegistrationWorkerService
             ["external_sim_url"] = _options.ExternalSimUrl
         });
 
-        try
+        while (!cancellationToken.IsCancellationRequested)
         {
-            while (!cancellationToken.IsCancellationRequested)
+            bool drainingStopRequested = false;
+            try
             {
-                ConsumeResult<string, string>? result = null;
+                using var consumer = new ConsumerBuilder<string, string>(consumerConfig).Build();
+                consumer.Subscribe(_options.KafkaDomainEventsTopic);
+
                 try
                 {
-                    result = consumer.Consume(TimeSpan.FromMilliseconds(500));
-                }
-                catch (ConsumeException ex)
-                {
-                    StructuredJsonLogger.LogEvent(_options.InstanceId, "kafka_consume_error", new Dictionary<string, object?>
+                    while (!cancellationToken.IsCancellationRequested)
                     {
-                        ["error"] = ex.Error.Reason
-                    });
-                    await Task.Delay(1500, cancellationToken);
-                    continue;
-                }
+                        ConsumeResult<string, string>? result = null;
+                        try
+                        {
+                            result = consumer.Consume(TimeSpan.FromMilliseconds(500));
+                        }
+                        catch (ConsumeException ex)
+                        {
+                            bool shouldRecreate = ex.Error.IsFatal ||
+                                ex.Error.Code is ErrorCode.UnknownTopicOrPart or ErrorCode.Local_UnknownPartition;
+                            StructuredJsonLogger.LogEvent(_options.InstanceId,
+                                shouldRecreate ? "kafka_consumer_reconnecting" : "kafka_consume_error",
+                                new Dictionary<string, object?>
+                                {
+                                    ["error"] = ex.Error.Reason,
+                                    ["code"] = ex.Error.Code.ToString()
+                                });
+                            await Task.Delay(1500, cancellationToken);
+                            if (shouldRecreate)
+                            {
+                                break;
+                            }
+                            continue;
+                        }
 
-                if (result == null || result.IsPartitionEOF || result.Message == null)
-                {
-                    continue;
-                }
+                        if (result == null || result.IsPartitionEOF || result.Message == null)
+                        {
+                            continue;
+                        }
 
-                // Web О6.3: Завершуємо поточну обробку з бюджетом дренування та комітимо offset ТІЛЬКИ після COMMIT БД.
-                using var drainCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-                bool processed = await ProcessMessageAsync(result.Message.Value, drainCts.Token);
-                if (processed)
-                {
-                    consumer.Commit(result);
-                }
+                        // Web О6.3: Завершуємо поточну обробку з бюджетом дренування та комітимо offset ТІЛЬКИ після COMMIT БД.
+                        using var drainCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+                        bool processed = await ProcessMessageAsync(result.Message.Value, drainCts.Token);
+                        if (processed)
+                        {
+                            consumer.Commit(result);
+                        }
 
-                if (cancellationToken.IsCancellationRequested)
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            StructuredJsonLogger.LogEvent(_options.InstanceId, "kafka_worker_draining_completed", new Dictionary<string, object?>
+                            {
+                                ["partition"] = result.Partition.Value,
+                                ["offset"] = result.Offset.Value,
+                                ["committed"] = processed
+                            });
+                            drainingStopRequested = true;
+                            break;
+                        }
+                    }
+                }
+                finally
                 {
-                    StructuredJsonLogger.LogEvent(_options.InstanceId, "kafka_worker_draining_completed", new Dictionary<string, object?>
+                    try
                     {
-                        ["partition"] = result.Partition.Value,
-                        ["offset"] = result.Offset.Value,
-                        ["committed"] = processed
-                    });
+                        consumer.Close();
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (drainingStopRequested)
+                {
                     break;
                 }
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
-        finally
-        {
-            try
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                consumer.Close();
+                break;
             }
-            catch
+            catch (Exception ex)
             {
+                StructuredJsonLogger.LogEvent(_options.InstanceId, "kafka_worker_loop_error", new Dictionary<string, object?>
+                {
+                    ["error"] = ex.Message
+                });
+                try
+                {
+                    await Task.Delay(1500, cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
             }
         }
     }

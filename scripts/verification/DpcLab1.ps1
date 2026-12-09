@@ -278,6 +278,15 @@
         Write-Fail $Ctx "Резервний GET при зупиненому app-a повернув $doneDuringDown/$sigtermBatchCount"
     }
 
+    # Регресійна перевірка РПО ЛР2: /v1/compute залишається доступним через Nginx (app-b) до відновлення app-a
+    $computeWhileDownRes = Invoke-WebRequest -Uri "$baseUrl/v1/compute" -Method Post -Headers $headers -Body '{"a":0.0,"b":60.0,"n":100000,"workers":2,"method":"trapezoid","order":"natural","mode":"local"}' -SkipHttpErrorCheck
+    $computeWhileDown = if ([int]$computeWhileDownRes.StatusCode -eq 200) { (Get-ResponseText $computeWhileDownRes) | ConvertFrom-Json } else { $null }
+    if ([int]$computeWhileDownRes.StatusCode -eq 200 -and $null -ne $computeWhileDown.value -and $null -ne $computeWhileDown.reference -and $null -ne $computeWhileDown.error -and $null -ne $computeWhileDown.wall_s -and [int]$computeWhileDown.workers -eq 2 -and [string]$computeWhileDown.instance_id -eq "app-b") {
+        Write-Pass "Д1.4 -> ЛР2: POST /v1/compute через Nginx при повністю зупиненому app-a -> 200 OK (instance=$($computeWhileDown.instance_id), workers=$($computeWhileDown.workers), wall_s=$($computeWhileDown.wall_s))"
+    } else {
+        Write-Fail $Ctx "Помилка доступності /v1/compute при зупиненому app-a: HTTP $([int]$computeWhileDownRes.StatusCode)"
+    }
+
     & $dockerExe compose restart app-a | Out-Null
     for ($w = 0; $w -lt 40; $w++) {
         Start-Sleep -Milliseconds 300

@@ -95,6 +95,15 @@ public sealed class RequestIdentityMiddleware
                     "Операція порушує обмеження цілісності предметної області у PostgreSQL.",
                     "domain_invariant_violation");
             }
+            else if (pgEx.SqlState == "22021")
+            {
+                await ProblemDetailsMapper.WriteProblemResponseAsync(
+                    context, _options,
+                    StatusCodes.Status400BadRequest,
+                    "Некоректний символ у параметрах запиту",
+                    "Параметри запиту містять неприпустимий нульовий байт (\\u0000) або некоректну послідовність UTF-8.",
+                    "invalid_character");
+            }
             else
             {
                 await ProblemDetailsMapper.WriteProblemResponseAsync(

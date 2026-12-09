@@ -398,4 +398,72 @@ public sealed class WebLab6CompatibilityAndLifecycleTests : IClassFixture<WebApp
         string raw = await resp.Content.ReadAsStringAsync();
         Assert.Contains("\"status\":\"ready\"", raw, StringComparison.Ordinal);
     }
+
+    [SkippableFact]
+    public async Task Web_O63_ReadinessEndpoint_WhenDraining_Returns503ProblemDetailsWithRetryAfter()
+    {
+        Skip.If(!await TestEnvironment.IsDatabaseAvailableAsync(), "PostgreSQL недоступний.");
+        await TestEnvironment.EnsureTestDatabaseReadyAsync();
+
+        using var drainFactory = _baseFactory.WithWebHostBuilder(b => b.UseSetting("INSTANCE_ID", "app-drain-test"));
+        using var client = drainFactory.CreateClient();
+        var gatewayRegistry = drainFactory.Services.GetRequiredService<GatewayConnectionRegistry>();
+        await gatewayRegistry.BeginShutdownDrainAsync("app-drain-test");
+
+        using var resp = await client.GetAsync("/ready");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, resp.StatusCode);
+        Assert.Equal("application/problem+json", resp.Content.Headers.ContentType?.MediaType);
+        Assert.True(resp.Headers.TryGetValues("Retry-After", out var retryVals) && retryVals.Contains("1"));
+
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        Assert.Equal("https://urn.c10.edu.ua/problems/service_draining", doc.RootElement.GetProperty("type").GetString());
+        Assert.Equal(503, doc.RootElement.GetProperty("status").GetInt32());
+        Assert.Equal("service_draining", doc.RootElement.GetProperty("error_code").GetString());
+        Assert.Equal("draining", doc.RootElement.GetProperty("reason").GetString());
+    }
+
+    [SkippableFact]
+    public async Task Web_O63_ReadinessEndpoint_WhenDatabaseUnavailable_Returns503ProblemDetailsWithRetryAfter()
+    {
+        Skip.If(!await TestEnvironment.IsDatabaseAvailableAsync(), "PostgreSQL недоступний.");
+        await TestEnvironment.EnsureTestDatabaseReadyAsync();
+
+        var toggleDb = new ToggleableDbConnectionFactory(new ServiceOptions
+        {
+            DbConnectionString = TestEnvironment.ConnectionString
+        });
+
+        using var failFactory = _baseFactory.WithWebHostBuilder(b =>
+            b.ConfigureServices(s => s.AddSingleton<IDbConnectionFactory>(toggleDb)));
+        using var client = failFactory.CreateClient();
+        toggleDb.ShouldFail = true;
+
+        using var resp = await client.GetAsync("/ready");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, resp.StatusCode);
+        Assert.Equal("application/problem+json", resp.Content.Headers.ContentType?.MediaType);
+        Assert.True(resp.Headers.TryGetValues("Retry-After", out var retryVals) && retryVals.Contains("1"));
+
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        Assert.Equal("https://urn.c10.edu.ua/problems/database_unavailable", doc.RootElement.GetProperty("type").GetString());
+        Assert.Equal(503, doc.RootElement.GetProperty("status").GetInt32());
+        Assert.Equal("database_unavailable", doc.RootElement.GetProperty("error_code").GetString());
+        Assert.Equal("database_unavailable", doc.RootElement.GetProperty("reason").GetString());
+    }
+
+    private sealed class ToggleableDbConnectionFactory : IDbConnectionFactory
+    {
+        private readonly NpgsqlConnectionFactory _inner;
+        public bool ShouldFail { get; set; }
+
+        public ToggleableDbConnectionFactory(ServiceOptions options) => _inner = new NpgsqlConnectionFactory(options);
+
+        public Task<NpgsqlConnection> OpenConnectionAsync(CancellationToken cancellationToken = default)
+        {
+            if (ShouldFail)
+            {
+                throw new NpgsqlException("Simulated database unavailability for /ready 503 test.");
+            }
+            return _inner.OpenConnectionAsync(cancellationToken);
+        }
+    }
 }

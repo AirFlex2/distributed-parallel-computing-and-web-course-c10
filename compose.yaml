@@ -40,7 +40,7 @@ x-app-common-env: &app-common-env
   SPARK_DEFAULT_DATASET: "${SPARK_DEFAULT_DATASET:-main}"
   SPARK_DEFAULT_PARTITIONS: "${SPARK_DEFAULT_PARTITIONS:-16}"
   KAFKA_NOTIFICATIONS_TOPIC: "${KAFKA_NOTIFICATIONS_TOPIC:-notifications}"
-  KAFKA_ENROLLMENTS_TOPIC: "${KAFKA_ENROLLMENTS_TOPIC:-enrollments}"
+  KAFKA_ENROLLMENTS_TOPIC: "${EVENTS_TOPIC:-${KAFKA_ENROLLMENTS_TOPIC:-enrollments}}"
   LOW_SEATS_THRESHOLD: "${LOW_SEATS_THRESHOLD:-5}"
   SECOND_CHOICE_ENABLED: "${SECOND_CHOICE_ENABLED:-true}"
   ETCD_URL: "${ETCD_URL:-http://etcd:2379}"
@@ -128,9 +128,15 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: "/var/lib/kafka/data"
       KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
     ports:
       - "127.0.0.1:9094:9094"
+    networks:
+      default:
+        aliases:
+          - broker
+          - kafka
     volumes:
       - kafkadata:/var/lib/kafka/data
     healthcheck:
@@ -150,7 +156,7 @@ services:
       KAFKA_DOMAIN_EVENTS_PARTITIONS: "3"
       KAFKA_NOTIFICATIONS_TOPIC: "${KAFKA_NOTIFICATIONS_TOPIC:-notifications}"
       KAFKA_NOTIFICATIONS_PARTITIONS: "3"
-      KAFKA_ENROLLMENTS_TOPIC: "${KAFKA_ENROLLMENTS_TOPIC:-enrollments}"
+      KAFKA_ENROLLMENTS_TOPIC: "${EVENTS_TOPIC:-${KAFKA_ENROLLMENTS_TOPIC:-enrollments}}"
       KAFKA_ENROLLMENTS_PARTITIONS: "3"
     volumes:
       - ./configs/kafka:/scripts:ro
@@ -567,7 +573,7 @@ services:
       SPARK_CONF_DIR: "/opt/spark-conf"
       DATABASE_URL: "${DATABASE_URL:-host=postgres port=5432 dbname=${POSTGRES_DB:-dpc_c10} user=${POSTGRES_USER:-dpc_user} password=${POSTGRES_PASSWORD:-dpc_password}}"
       KAFKA_BOOTSTRAP: "${KAFKA_BOOTSTRAP_SERVERS:-broker:9092}"
-      EVENTS_TOPIC: "${KAFKA_ENROLLMENTS_TOPIC:-enrollments}"
+      EVENTS_TOPIC: "${EVENTS_TOPIC:-${KAFKA_ENROLLMENTS_TOPIC:-enrollments}}"
       CHECKPOINT_DIR: "${STREAM_CHECKPOINT_DIR:-/data/checkpoints/stream}"
       WATERMARK_SECONDS: "${WATERMARK_SECONDS:-60}"
       STREAM_KEY: "${STREAM_KEY:-default}"

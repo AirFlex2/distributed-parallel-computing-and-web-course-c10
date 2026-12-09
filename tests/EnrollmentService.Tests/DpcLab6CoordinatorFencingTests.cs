@@ -284,4 +284,48 @@ public sealed class DpcLab6CoordinatorFencingTests : IClassFixture<WebApplicatio
             await cleanup.ExecuteNonQueryAsync();
         }
     }
+
+    [Theory]
+    [InlineData("/v1/history?limit=0", "invalid_limit")]
+    [InlineData("/v1/history?limit=501", "invalid_limit")]
+    [InlineData("/v1/history?limit=abc", "invalid_limit")]
+    [InlineData("/v1/history?include_isolated_test=abc", "invalid_include_isolated_test")]
+    [InlineData("/v1/history/check?scope=invalid", "invalid_scope")]
+    public async Task Dpc_O11_HistoryEndpoints_InvalidQueryParameters_Return400ProblemDetails(string url, string expectedErrorCode)
+    {
+        using var dpc = _factory.CreateClient();
+        dpc.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", TestEnvironment.ApiAuthToken);
+
+        using var resp = await dpc.GetAsync(url);
+        Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+        Assert.Equal("application/problem+json", resp.Content.Headers.ContentType?.MediaType);
+
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        Assert.Equal(400, doc.RootElement.GetProperty("status").GetInt32());
+        Assert.Equal(expectedErrorCode, doc.RootElement.GetProperty("error_code").GetString());
+    }
+
+    [SkippableFact]
+    public async Task Dpc_O11_HistoryEndpoints_ValidAndDefaultParameters_Return200()
+    {
+        Skip.If(!await TestEnvironment.IsDatabaseAvailableAsync(), "PostgreSQL недоступний.");
+        await TestEnvironment.EnsureTestDatabaseReadyAsync();
+
+        using var dpc = _factory.CreateClient();
+        dpc.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", TestEnvironment.ApiAuthToken);
+
+        foreach (string validUrl in new[]
+        {
+            "/v1/history",
+            "/v1/history?limit=1&include_isolated_test=false",
+            "/v1/history?limit=500&include_isolated_test=true",
+            "/v1/history/check",
+            "/v1/history/check?scope=production",
+            "/v1/history/check?scope=unsafe_test"
+        })
+        {
+            using var resp = await dpc.GetAsync(validUrl);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        }
+    }
 }

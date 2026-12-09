@@ -71,11 +71,20 @@ public sealed class GatewayKafkaConsumerService : BackgroundService
                         }
                         catch (ConsumeException ex)
                         {
-                            StructuredJsonLogger.LogEvent(_options.InstanceId, "gateway_kafka_consume_error", new Dictionary<string, object?>
-                            {
-                                ["error"] = ex.Error.Reason
-                            });
+                            bool shouldRecreate = ex.Error.IsFatal ||
+                                ex.Error.Code is ErrorCode.UnknownTopicOrPart or ErrorCode.Local_UnknownPartition;
+                            StructuredJsonLogger.LogEvent(_options.InstanceId,
+                                shouldRecreate ? "gateway_kafka_consumer_reconnecting" : "gateway_kafka_consume_error",
+                                new Dictionary<string, object?>
+                                {
+                                    ["error"] = ex.Error.Reason,
+                                    ["code"] = ex.Error.Code.ToString()
+                                });
                             await Task.Delay(1000, stoppingToken);
+                            if (shouldRecreate)
+                            {
+                                break;
+                            }
                             continue;
                         }
 

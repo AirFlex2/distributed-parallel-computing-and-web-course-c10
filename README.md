@@ -99,7 +99,7 @@ node --test tests/client/notifications.test.mjs
 # Повна модульна верифікація ЛР1–ЛР6 (недеструктивна щодо основного потоку Spark)
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_all.ps1
 
-# Окремі деструктивні перевірки Web О6.4 (відтворено за 12.159 с, 4 192/4 192, помилок 0%) та РПО О6.3:
+# Окремі деструктивні перевірки Web О6.4 (відтворено за 12.203 с, 4 192/4 194, помилок 0.0477%) та РПО О6.3:
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_rolling_update.ps1
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_fencing.ps1
 # Або запуск verify_all разом із деструктивними тестами ЛР6:

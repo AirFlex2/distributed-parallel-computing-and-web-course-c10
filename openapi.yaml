@@ -3289,10 +3289,13 @@ paths:
                 $ref: "#/components/schemas/ReadyResponse"
         "503":
           description: Екземпляр завершує роботу або база даних недоступна
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfterHeader"
           content:
-            application/json:
+            application/problem+json:
               schema:
-                $ref: "#/components/schemas/ReadyResponse"
+                $ref: "#/components/schemas/ProblemDetails"
 
   /v1/ws-tickets:
     post:
@@ -3571,6 +3574,12 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/CreateSecondChoiceRequest"
+            examples:
+              normal:
+                summary: Створення наміру другого вибору для груп ЛР6
+                value:
+                  primary_group_id: DISC-LR6-PRIM-OPEN
+                  second_choice_group_id: DISC-LR6-SEC-OPEN
       responses:
         "201":
           description: Намір другого вибору збережено
@@ -3751,6 +3760,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/StreamPanelResponse"
+        "400":
+          description: Некоректні параметри запиту
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "401":
           description: Відсутній або недійсний службовий Bearer-токен РПО
           content:
@@ -3787,6 +3802,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/StreamPanelResponse"
+        "400":
+          description: Некоректні параметри запиту
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "401":
           description: Відсутній або недійсний службовий Bearer-токен РПО
           content:
@@ -3852,6 +3873,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/CoordinatorHistoryResponse"
+        "400":
+          description: Некоректні параметри запиту
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "401":
           description: Відсутній або недійсний службовий Bearer-токен РПО
           content:
@@ -3882,6 +3909,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/CoordinatorHistoryCheckResponse"
+        "400":
+          description: Некоректні параметри запиту
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "401":
           description: Відсутній або недійсний службовий Bearer-токен РПО
           content:

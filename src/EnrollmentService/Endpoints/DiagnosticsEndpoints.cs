@@ -1,3 +1,4 @@
+using EnrollmentService.Http;
 using EnrollmentService.Metrics;
 using EnrollmentService.Queues;
 using EnrollmentService.Services;
@@ -60,9 +61,17 @@ public static class DiagnosticsEndpoints
             if (workerPool.IsShuttingDown || gatewayRegistry.IsDraining)
             {
                 ctx.Response.Headers["Retry-After"] = "1";
-                return Results.Json(
-                    new { status = "draining", instance = opts.InstanceId },
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
+                return ProblemDetailsMapper.CreateProblemResult(
+                    ctx, opts,
+                    StatusCodes.Status503ServiceUnavailable,
+                    "Service Unavailable",
+                    "Екземпляр завершує роботу і не приймає новий трафік.",
+                    "service_draining",
+                    new Dictionary<string, object?>
+                    {
+                        ["reason"] = "draining",
+                        ["instance"] = opts.InstanceId
+                    });
             }
 
             try
@@ -77,9 +86,17 @@ public static class DiagnosticsEndpoints
             catch
             {
                 ctx.Response.Headers["Retry-After"] = "1";
-                return Results.Json(
-                    new { status = "database_unavailable", instance = opts.InstanceId },
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
+                return ProblemDetailsMapper.CreateProblemResult(
+                    ctx, opts,
+                    StatusCodes.Status503ServiceUnavailable,
+                    "Service Unavailable",
+                    "База даних PostgreSQL тимчасово недоступна.",
+                    "database_unavailable",
+                    new Dictionary<string, object?>
+                    {
+                        ["reason"] = "database_unavailable",
+                        ["instance"] = opts.InstanceId
+                    });
             }
         });
 
